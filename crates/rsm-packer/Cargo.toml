@@ -1,0 +1,15 @@
+[package]
+name = "rsm-packer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+rsm-core = { path = "../rsm-core" }
+clap.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+rsm-registry = { path = "../rsm-registry" }
+tempfile.workspace = true

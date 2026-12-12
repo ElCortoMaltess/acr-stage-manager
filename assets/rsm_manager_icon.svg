@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="RSM Stage Manager">
+  <!-- Companion to Rally Studio Maker's hairpin road-book tulip: dark motorsport badge + rally-gold hairpin landing into stage dock bar. -->
+  <rect x="1.5" y="1.5" width="61" height="61" rx="13" fill="#15181d" stroke="#e5a93c" stroke-width="3"/>
+  <path d="M21 44.5V25.5a11 11 0 0 1 22 0v7.5" fill="none" stroke="#f1cf46" stroke-width="7.2" stroke-linejoin="round"/>
+  <path d="M32.8 32h20.4L43 45.8z" fill="#f1cf46"/>
+  <circle cx="21" cy="45.5" r="5.8" fill="#f1cf46"/>
+  <rect x="33.5" y="49.2" width="19" height="4.2" rx="2.1" fill="#eceff4"/>
+</svg>

@@ -1,0 +1,22 @@
+[package]
+name = "rsm-manager"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+rsm-core = { path = "../rsm-core" }
+rsm-registry = { path = "../rsm-registry" }
+eframe.workspace = true
+egui.workspace = true
+image.workspace = true
+rfd.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+
+[dev-dependencies]
+rqrr.workspace = true
+tempfile.workspace = true

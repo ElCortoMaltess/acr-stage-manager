@@ -1,0 +1,32 @@
+# Rust build artifacts
+/target
+**/*.rs.bk
+*.pdb
+
+# Local working, backup, and release staging folders
+/tmp
+/dist
+/_backup_*
+
+# Stage packs, game extracts, and optional local tools (never commit game data or third-party binaries)
+*.rsmstage
+*.usmap
+*.pak
+*.utoc
+*.ucas
+/tools
+
+# Signing keys and secrets
+*.key
+*.pem
+.env
+.env.*
+
+# OS / editor junk
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+.vscode/
+.idea/
