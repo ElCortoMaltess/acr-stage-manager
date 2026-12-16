@@ -1,0 +1,18 @@
+{
+  "format_version": 1,
+  "channel": "draft",
+  "surface": "tarmac",
+  "level": {"row_name": "RsmFixtureTarmac", "template_row": "WelesS4HafrenSouth",
+            "package_path": "/Game/RSM/rsmfixture/tarmac/RsmFixtureTarmac", "asset_name": "RsmFixtureTarmac"},
+  "location": {"row_name": "RsmFixture", "template_row": "Alsace", "surface": "tarmac", "name": "RSM FIXTURE",
+               "history_and_trivia": "Fixture card: a tarmac stage built on the gravel host level."},
+  "track": {"row_name": "RsmFixtureTarmac", "template_row": "Munster", "name": "Fixture tarmac stage"},
+  "variants": [{
+    "row_name": "RsmFixtureTarmacFullForward", "template_row": "WelesS4HafrenSouthFullForward",
+    "surface_template_row": "AlsaceS2MunsterFullForward", "surface": "tarmac", "name": "TEST",
+    "stage_name": "Fixture tarmac stage", "length_km": 5.23, "average_road_width_m": 4.7,
+    "elevation_min_m": 365.4, "elevation_max_m": 549.7, "elevation_start_m": 365.4,
+    "start_lat": 0.0, "start_lon": 0.0, "sectors_km": [1.74, 1.74, 1.74]
+  }],
+  "tracks_textures": []
+}

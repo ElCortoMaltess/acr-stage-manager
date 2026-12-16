@@ -14,8 +14,7 @@ use crate::unversioned::{
     DataTableExport, FTextValue, MappedName, PropType, PropValue, UnversionedStruct,
     SCHEMA_DT_LOADING_SCREEN, SCHEMA_DT_RALLY_WEEKEND_CALENDAR_PRESET, SCHEMA_DT_TRACKS,
     SCHEMA_DT_TRACKS_LOCATIONS, SCHEMA_DT_TRACKS_VARIANTS, SCHEMA_SOFT_OBJ_ROW,
-};
-use crate::zen_pkg::ZenDataTablePackage;
+};use crate::zen_pkg::ZenDataTablePackage;
 use crate::{RegistryError, Result};
 
 /// Summary of safe foreign DataTable row merging into `zz_rsm_registry_*`.
@@ -401,6 +400,263 @@ fn resolve_location_template<'a>(card: &'a MenuCard, surface: SurfacePreset) -> 
     }
 }
 
+/// `DT_TracksVariants` field indices the surface / weather step writes.
+const VAR_SURFACE_TYPES: usize = 3;
+const VAR_SETUP_SURFACE: usize = 4;
+const VAR_TIRE_COMPOUNDS: usize = 5;
+const VAR_SECTORS: usize = 18;
+const VAR_WEATHER_CONFIG: usize = 20;
+/// `SectorData` field indices.
+const SECTOR_LENGTH: usize = 0;
+const SECTOR_SURFACE: usize = 1;
+
+/// The `WeatherConfig` and `SurfaceTypes` row references the stock `DT_TracksVariants` rows use,
+/// keyed by lowercase row name. Only these names are accepted from a card (no guess, no fallback).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct VariantCatalog {
+    /// lowercase row name -> (row name as the game spells it, the `DbRef` value to write)
+    pub(crate) weather: BTreeMap<String, (String, PropValue)>,
+    pub(crate) surfaces: BTreeMap<String, (String, PropValue)>,
+}
+
+impl VariantCatalog {
+    fn from_table(t: &LoadedTable) -> Self {
+        let mut cat = Self::default();
+        let add = |map: &mut BTreeMap<String, (String, PropValue)>, v: &PropValue| {
+            if let PropValue::Struct(st) = v {
+                if let Some(PropValue::Name(mn)) = st.get(1) {
+                    if let Ok(n) = t.pkg.get_name(mn.index) {
+                        map.entry(n.to_ascii_lowercase())
+                            .or_insert_with(|| (n.to_string(), v.clone()));
+                    }
+                }
+            }
+        };
+        for (_, row) in &t.table.rows {
+            if let Some(v) = row.get(VAR_WEATHER_CONFIG) {
+                add(&mut cat.weather, v);
+            }
+            if let Some(PropValue::Map { entries, .. }) = row.get(VAR_SURFACE_TYPES) {
+                for (k, _) in entries {
+                    add(&mut cat.surfaces, k);
+                }
+            }
+            if let Some(PropValue::Struct(st)) = row.get(VAR_SETUP_SURFACE) {
+                add(&mut cat.surfaces, &PropValue::Struct(st.clone()));
+            }
+            if let Some(PropValue::Array(secs)) = row.get(VAR_SECTORS) {
+                for s in secs {
+                    if let PropValue::Struct(sec) = s {
+                        if let Some(v) = sec.get(SECTOR_SURFACE) {
+                            add(&mut cat.surfaces, v);
+                        }
+                    }
+                }
+            }
+        }
+        cat
+    }
+
+    fn known(map: &BTreeMap<String, (String, PropValue)>) -> String {
+        map.values().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ")
+    }
+
+    fn surface<'a>(&'a self, variant: &str, field: &str, name: &str) -> Result<&'a (String, PropValue)> {
+        self.surfaces.get(&name.trim().to_ascii_lowercase()).ok_or_else(|| {
+            RegistryError::InvalidMenuCard(format!(
+                "variant '{variant}': {field} names the surface '{name}', which is not a SurfaceTypes row of the game (known: {})",
+                Self::known(&self.surfaces)
+            ))
+        })
+    }
+}
+
+/// Name (row part) of a `DbRef` value written by `VariantCatalog`, lowercase.
+fn db_ref_key(v: &PropValue, cat: &VariantCatalog) -> Option<String> {
+    cat.surfaces
+        .iter()
+        .find(|(_, (_, val))| val == v)
+        .map(|(k, _)| k.clone())
+}
+
+/// Write the surface and weather fields of one RSM `DT_TracksVariants` row.
+///
+/// Default (old cards): SurfaceTypes (3), CarSetupDefaultSurfaceType (4) and TireCompounds (5) are
+/// copied from the surface template row, every sector (18) takes the template's first sector surface,
+/// and WeatherConfig (20) is copied from the surface template row too (before v0.1.2 it stayed the
+/// base `template_row`'s value).
+/// Optional card fields: `weather_config_row` sets 20, `surface_shares` sets 3, `sector_surfaces`
+/// sets the surface of each sector. Any name the game does not use, a wrong count or shares that do
+/// not sum to 1 is an error naming the field; nothing falls back silently.
+pub(crate) fn apply_variant_surface_and_weather(
+    row: &mut UnversionedStruct,
+    surf_tmpl: &UnversionedStruct,
+    v: &VariantCard,
+    cat: &VariantCatalog,
+) -> Result<()> {
+    let vname = v.row_name.as_str();
+    for idx in [VAR_SURFACE_TYPES, VAR_SETUP_SURFACE, VAR_TIRE_COMPOUNDS] {
+        if let Some(val) = surf_tmpl.get(idx) {
+            row.set(idx, val.clone());
+        }
+    }
+
+    // 20: WeatherConfig
+    match v.weather_config_row.as_deref() {
+        Some(name) => {
+            let (_, val) = cat
+                .weather
+                .get(&name.trim().to_ascii_lowercase())
+                .filter(|_| !name.trim().is_empty())
+                .ok_or_else(|| {
+                    RegistryError::InvalidMenuCard(format!(
+                        "variant '{vname}': weather_config_row '{name}' is not a WeatherConfig row of the game (known: {})",
+                        VariantCatalog::known(&cat.weather)
+                    ))
+                })?;
+            row.set(VAR_WEATHER_CONFIG, val.clone());
+        }
+        None => {
+            if let Some(val) = surf_tmpl.get(VAR_WEATHER_CONFIG) {
+                row.set(VAR_WEATHER_CONFIG, val.clone());
+            }
+        }
+    }
+
+    // 3: SurfaceTypes share for mixed stages
+    if let Some(shares) = &v.surface_shares {
+        if shares.is_empty() {
+            return Err(RegistryError::InvalidMenuCard(format!(
+                "variant '{vname}': surface_shares is empty"
+            )));
+        }
+        let tmpl_total: f32 = match surf_tmpl.get(VAR_SURFACE_TYPES) {
+            Some(PropValue::Map { entries, .. }) => entries
+                .iter()
+                .map(|(_, x)| if let PropValue::F32(f) = x { *f } else { 0.0 })
+                .sum(),
+            _ => 0.0,
+        };
+        let scale = if tmpl_total > 0.0 { tmpl_total } else { 100.0 };
+        let mut sum = 0.0f32;
+        let mut entries: Vec<(String, PropValue, f32)> = Vec::with_capacity(shares.len());
+        for (name, &share) in shares {
+            if !share.is_finite() || share <= 0.0 || share > 1.0 {
+                return Err(RegistryError::InvalidMenuCard(format!(
+                    "variant '{vname}': surface_shares '{name}' = {share} must be a fraction above 0 and at most 1"
+                )));
+            }
+            let (game_name, val) = cat.surface(vname, "surface_shares", name)?;
+            if entries.iter().any(|(n, _, _)| n.eq_ignore_ascii_case(game_name)) {
+                return Err(RegistryError::InvalidMenuCard(format!(
+                    "variant '{vname}': surface_shares names '{game_name}' twice"
+                )));
+            }
+            sum += share;
+            entries.push((game_name.clone(), val.clone(), share));
+        }
+        if (sum - 1.0).abs() > 0.01 {
+            return Err(RegistryError::InvalidMenuCard(format!(
+                "variant '{vname}': surface_shares sum to {sum:.3}, not 1"
+            )));
+        }
+        // The setup / tyre surface (field 4, from the surface template) must not be a minor surface.
+        if let Some(setup_key) = surf_tmpl.get(VAR_SETUP_SURFACE).and_then(|x| db_ref_key(x, cat)) {
+            let setup_share = entries
+                .iter()
+                .find(|(n, _, _)| n.to_ascii_lowercase() == setup_key)
+                .map(|e| e.2)
+                .unwrap_or(0.0);
+            if let Some(top) = entries.iter().find(|e| e.2 > setup_share + 1e-6) {
+                return Err(RegistryError::InvalidMenuCard(format!(
+                    "variant '{vname}': surface_shares make '{}' the main surface ({:.0} %) but the surface template \
+                     gives the car setup and tyres of '{}' ({:.0} %): pick the surface template of the main surface",
+                    top.0,
+                    top.2 * 100.0,
+                    cat.surfaces.get(&setup_key).map(|s| s.0.as_str()).unwrap_or("?"),
+                    setup_share * 100.0
+                )));
+            }
+        }
+        // Main surface first (as the stock mixed rows), then by name: deterministic.
+        entries.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+        let map_entries = entries
+            .into_iter()
+            .map(|(_, val, share)| (val, PropValue::F32(share / sum * scale)))
+            .collect();
+        row.set(
+            VAR_SURFACE_TYPES,
+            PropValue::Map {
+                num_remove: 0,
+                entries: map_entries,
+            },
+        );
+    }
+
+    // 18: Sectors (length from the card, surface from the card or the template's first sector)
+    let per_sector: Option<Vec<PropValue>> = match &v.sector_surfaces {
+        None => None,
+        Some(list) => {
+            if list.len() != v.sectors_km.len() {
+                return Err(RegistryError::InvalidMenuCard(format!(
+                    "variant '{vname}': sector_surfaces has {} entries but sectors_km has {}",
+                    list.len(),
+                    v.sectors_km.len()
+                )));
+            }
+            let mut out = Vec::with_capacity(list.len());
+            for name in list {
+                let (game_name, val) = cat.surface(vname, "sector_surfaces", name)?;
+                let in_share = match &v.surface_shares {
+                    Some(sh) => sh.keys().any(|k| k.trim().eq_ignore_ascii_case(game_name)),
+                    None => surf_tmpl
+                        .get(VAR_SETUP_SURFACE)
+                        .and_then(|x| db_ref_key(x, cat))
+                        .map(|k| k == game_name.to_ascii_lowercase())
+                        .unwrap_or(false),
+                };
+                if !in_share {
+                    return Err(RegistryError::InvalidMenuCard(format!(
+                        "variant '{vname}': sector_surfaces names '{game_name}' but surface_shares does not give it a share"
+                    )));
+                }
+                out.push(val.clone());
+            }
+            Some(out)
+        }
+    };
+    let surf_sector_surface = match surf_tmpl.get(VAR_SECTORS) {
+        Some(PropValue::Array(secs)) => secs.first().and_then(|s| match s {
+            PropValue::Struct(st) => st.get(SECTOR_SURFACE).cloned(),
+            _ => None,
+        }),
+        _ => None,
+    };
+    let base_sector = match row.get(VAR_SECTORS) {
+        Some(PropValue::Array(secs)) => secs.first().cloned(),
+        _ => None,
+    };
+    if let Some(PropValue::Struct(tmpl_sec)) = base_sector {
+        let mut new_sectors = Vec::with_capacity(v.sectors_km.len());
+        for (i, &km) in v.sectors_km.iter().enumerate() {
+            let mut sec = tmpl_sec.clone();
+            sec.set(SECTOR_LENGTH, PropValue::F32(km));
+            let surf = per_sector.as_ref().map(|p| &p[i]).or(surf_sector_surface.as_ref());
+            if let Some(surf_val) = surf {
+                sec.set(SECTOR_SURFACE, surf_val.clone());
+            }
+            new_sectors.push(PropValue::Struct(sec));
+        }
+        row.set(VAR_SECTORS, PropValue::Array(new_sectors));
+    } else if per_sector.is_some() {
+        return Err(RegistryError::InvalidMenuCard(format!(
+            "variant '{vname}': sector_surfaces given but the base template row '{}' has no sector to copy",
+            v.template_row
+        )));
+    }
+    Ok(())
+}
+
 /// Locate the stock `.utoc` inside `paks_dir` (e.g. `pakchunk1-Windows.utoc`) that holds all 9 stock menu DataTables.
 pub fn find_stock_utoc_with_menu_tables(paks_dir: &Path) -> Result<PathBuf> {
     let preferred = paks_dir.join("pakchunk1-Windows.utoc");
@@ -670,6 +926,8 @@ pub fn rebuild_registry_from_utoc_with_foreign(
     // Populate per-stage entries into DT_Levels, DT_TracksTextures, DT_Tracks, DT_TracksVariants, DT_LoadingScreen
     // in exact deterministic group + stage_order sequence.
     let mut seen_tex_rows: BTreeSet<String> = BTreeSet::new();
+    // WeatherConfig rows and SurfaceTypes rows the stock variants use (taken before any RSM row is added).
+    let variant_catalog = VariantCatalog::from_table(&dt_variants);
 
     for grp in &resolved_groups {
         for &st in &grp.stages {
@@ -761,13 +1019,6 @@ pub fn rebuild_registry_from_utoc_with_foreign(
                 let track_ref = dt_variants.db_ref("Tracks", &card.track.row_name);
                 row.set(2, track_ref);
 
-                // Copy SurfaceTypes (3), CarSetupDefaultSurfaceType (4), TireCompounds (5) from surface template row
-                for idx in [3usize, 4, 5] {
-                    if let Some(val) = surf_tmpl.get(idx) {
-                        row.set(idx, val.clone());
-                    }
-                }
-
                 row.set(6, PropValue::F32(v.length_km));
                 row.set(7, PropValue::Vector2D(v.elevation_min_m, v.elevation_max_m));
                 row.set(
@@ -802,30 +1053,10 @@ pub fn rebuild_registry_from_utoc_with_foreign(
                     row.set(14, r);
                 }
 
-                // Sectors (18): clone sector template from row & surface type from surf_tmpl
-                let surf_sector_surface = match surf_tmpl.get(18) {
-                    Some(PropValue::Array(secs)) => secs.first().and_then(|s| match s {
-                        PropValue::Struct(st) => st.get(1).cloned(),
-                        _ => None,
-                    }),
-                    _ => None,
-                };
-                let base_sector = match row.get(18) {
-                    Some(PropValue::Array(secs)) => secs.first().cloned(),
-                    _ => None,
-                };
-                if let Some(PropValue::Struct(tmpl_sec)) = base_sector {
-                    let mut new_sectors = Vec::with_capacity(v.sectors_km.len());
-                    for &km in &v.sectors_km {
-                        let mut sec = tmpl_sec.clone();
-                        sec.set(0, PropValue::F32(km));
-                        if let Some(surf_val) = &surf_sector_surface {
-                            sec.set(1, surf_val.clone());
-                        }
-                        new_sectors.push(PropValue::Struct(sec));
-                    }
-                    row.set(18, PropValue::Array(new_sectors));
-                }
+                // SurfaceTypes (3), CarSetupDefaultSurfaceType (4), TireCompounds (5), Sectors (18)
+                // and WeatherConfig (20): from the surface template row, or from the card's optional
+                // `weather_config_row` / `surface_shares` / `sector_surfaces`.
+                apply_variant_surface_and_weather(&mut row, &surf_tmpl, v, &variant_catalog)?;
 
                 dt_variants.push_row(&v.row_name, row)?;
             }
@@ -1080,4 +1311,197 @@ pub fn rebuild_registry_with_foreign(
 ) -> Result<((PathBuf, PathBuf, PathBuf), ForeignMergeReport)> {
     let stock_utoc = find_stock_utoc_with_menu_tables(paks_dir)?;
     rebuild_registry_from_utoc_with_foreign(&stock_utoc, stages, foreign_utocs, out_dir, base_name)
+}
+
+#[cfg(test)]
+mod surface_weather_tests {
+    //! Small fixture rows (no game files): the surface / weather step of one DT_TracksVariants row.
+    use super::*;
+
+    // fixture name indices
+    const SURF: u32 = 1;
+    const TARMAC: u32 = 2;
+    const GRAVEL: u32 = 3;
+    const WTC: u32 = 4;
+    const WALES: u32 = 5;
+    const ALSACE: u32 = 6;
+    const TCS: u32 = 7;
+    const GRAVEL_ONLY: u32 = 8;
+    const TARMAC_SNOW: u32 = 9;
+    const DEG: u32 = 10;
+    const MEDIUM: u32 = 11;
+
+    fn db(t: u32, r: u32) -> PropValue {
+        PropValue::Struct(UnversionedStruct::db_ref(t, r))
+    }
+
+    fn sector(km: f32, surf: u32) -> PropValue {
+        PropValue::Struct(UnversionedStruct {
+            fields: vec![(0, PropValue::F32(km)), (1, db(SURF, surf)), (2, db(DEG, MEDIUM))],
+        })
+    }
+
+    fn variant_row(surf: u32, tyres: u32, weather: u32) -> UnversionedStruct {
+        UnversionedStruct {
+            fields: vec![
+                (3, PropValue::Map { num_remove: 0, entries: vec![(db(SURF, surf), PropValue::F32(100.0))] }),
+                (4, db(SURF, surf)),
+                (5, db(TCS, tyres)),
+                (18, PropValue::Array(vec![sector(2.0, surf), sector(3.0, surf)])),
+                (20, db(WTC, weather)),
+            ],
+        }
+    }
+
+    fn host_gravel() -> UnversionedStruct {
+        variant_row(GRAVEL, GRAVEL_ONLY, WALES)
+    }
+
+    fn tmpl_tarmac() -> UnversionedStruct {
+        variant_row(TARMAC, TARMAC_SNOW, ALSACE)
+    }
+
+    fn catalog() -> VariantCatalog {
+        let mut c = VariantCatalog::default();
+        c.weather.insert("wales".into(), ("Wales".into(), db(WTC, WALES)));
+        c.weather.insert("alsace".into(), ("Alsace".into(), db(WTC, ALSACE)));
+        c.surfaces.insert("tarmac".into(), ("Tarmac".into(), db(SURF, TARMAC)));
+        c.surfaces.insert("gravel".into(), ("Gravel".into(), db(SURF, GRAVEL)));
+        c
+    }
+
+    fn card_variant() -> VariantCard {
+        serde_json::from_str(
+            r#"{"row_name":"RsmTestFullForward","template_row":"WelesS4HafrenSouthFullForward",
+                "surface_template_row":"AlsaceS2MunsterFullForward","name":"T","stage_name":"T",
+                "length_km":5.2,"average_road_width_m":4.7,"elevation_min_m":1,"elevation_max_m":2,
+                "elevation_start_m":1,"start_lat":0,"start_lon":0,"sectors_km":[1.7,1.7,1.8]}"#,
+        )
+        .unwrap()
+    }
+
+    fn sector_surfaces(row: &UnversionedStruct) -> Vec<PropValue> {
+        match row.get(18) {
+            Some(PropValue::Array(s)) => s
+                .iter()
+                .map(|x| match x {
+                    PropValue::Struct(st) => st.get(1).unwrap().clone(),
+                    _ => panic!(),
+                })
+                .collect(),
+            _ => panic!("no sectors"),
+        }
+    }
+
+    fn run(v: &VariantCard) -> Result<UnversionedStruct> {
+        let mut row = host_gravel();
+        apply_variant_surface_and_weather(&mut row, &tmpl_tarmac(), v, &catalog())?;
+        Ok(row)
+    }
+
+    fn err_text(v: &VariantCard) -> String {
+        run(v).expect_err("planted fault must be refused").to_string()
+    }
+
+    #[test]
+    fn old_card_takes_surface_and_weather_from_the_surface_template() {
+        let v = card_variant();
+        assert!(v.weather_config_row.is_none() && v.surface_shares.is_none() && v.sector_surfaces.is_none());
+        let row = run(&v).unwrap();
+        let t = tmpl_tarmac();
+        for idx in [3, 4, 5, 20] {
+            assert_eq!(row.get(idx), t.get(idx), "field {idx} must follow the surface template");
+        }
+        assert_eq!(row.get(20), Some(&db(WTC, ALSACE)), "WeatherConfig is no longer the host's Wales");
+        assert_eq!(sector_surfaces(&row), vec![db(SURF, TARMAC); 3]);
+        // sector lengths come from the card
+        if let Some(PropValue::Array(s)) = row.get(18) {
+            let km: Vec<_> = s.iter().map(|x| match x { PropValue::Struct(st) => st.get(0).cloned(), _ => None }).collect();
+            assert_eq!(km, vec![Some(PropValue::F32(1.7)), Some(PropValue::F32(1.7)), Some(PropValue::F32(1.8))]);
+        }
+    }
+
+    #[test]
+    fn card_weather_config_row_wins_case_insensitive() {
+        let mut v = card_variant();
+        v.weather_config_row = Some("wALES".into());
+        assert_eq!(run(&v).unwrap().get(20), Some(&db(WTC, WALES)));
+    }
+
+    #[test]
+    fn unknown_or_blank_weather_row_is_an_error_naming_it() {
+        let mut v = card_variant();
+        v.weather_config_row = Some("Provence".into());
+        let e = err_text(&v);
+        assert!(e.contains("weather_config_row 'Provence'") && e.contains("Alsace, Wales"), "{e}");
+        v.weather_config_row = Some("  ".into());
+        assert!(err_text(&v).contains("weather_config_row"));
+    }
+
+    #[test]
+    fn mixed_stage_shares_and_sector_surfaces_are_written() {
+        let mut v = card_variant();
+        v.surface_shares = Some([("gravel".to_string(), 0.2f32), ("Tarmac".to_string(), 0.8)].into_iter().collect());
+        v.sector_surfaces = Some(vec!["Tarmac".into(), "gravel".into(), "TARMAC".into()]);
+        let row = run(&v).unwrap();
+        match row.get(3) {
+            Some(PropValue::Map { entries, .. }) => {
+                assert_eq!(entries.len(), 2);
+                assert_eq!(entries[0].0, db(SURF, TARMAC), "main surface first");
+                assert!(matches!(entries[0].1, PropValue::F32(f) if (f - 80.0).abs() < 1e-3));
+                assert_eq!(entries[1].0, db(SURF, GRAVEL));
+                assert!(matches!(entries[1].1, PropValue::F32(f) if (f - 20.0).abs() < 1e-3));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(sector_surfaces(&row), vec![db(SURF, TARMAC), db(SURF, GRAVEL), db(SURF, TARMAC)]);
+        // setup and tyres stay the surface template's (tarmac)
+        assert_eq!(row.get(4), Some(&db(SURF, TARMAC)));
+        assert_eq!(row.get(5), Some(&db(TCS, TARMAC_SNOW)));
+    }
+
+    #[test]
+    fn planted_bad_mixed_fields_are_refused() {
+        let mut v = card_variant();
+        v.surface_shares = Some([("Mud".to_string(), 1.0f32)].into_iter().collect());
+        assert!(err_text(&v).contains("'Mud'"));
+
+        v.surface_shares = Some([("Tarmac".to_string(), 0.7f32), ("Gravel".to_string(), 0.2)].into_iter().collect());
+        assert!(err_text(&v).contains("sum to"));
+
+        v.surface_shares = Some([("Tarmac".to_string(), 0.3f32), ("Gravel".to_string(), 0.7)].into_iter().collect());
+        assert!(err_text(&v).contains("main surface"), "gravel-main share on a tarmac template");
+
+        v.surface_shares = Some(Default::default());
+        assert!(err_text(&v).contains("empty"));
+
+        let mut v = card_variant();
+        v.sector_surfaces = Some(vec!["Tarmac".into(), "Tarmac".into()]);
+        assert!(err_text(&v).contains("has 2 entries but sectors_km has 3"));
+
+        v.sector_surfaces = Some(vec!["Tarmac".into(), "Gravel".into(), "Tarmac".into()]);
+        assert!(err_text(&v).contains("does not give it a share"), "gravel sector with no share");
+
+        v.sector_surfaces = Some(vec!["Tarmac".into(), "Ice".into(), "Tarmac".into()]);
+        assert!(err_text(&v).contains("'Ice'"));
+    }
+
+    #[test]
+    fn card_json_old_new_and_unknown_fields() {
+        // old card: new fields absent, nothing serialized for them
+        let v = card_variant();
+        let s = serde_json::to_string(&v).unwrap();
+        assert!(!s.contains("weather_config_row") && !s.contains("surface_shares") && !s.contains("sector_surfaces"));
+        // new card round trip
+        let mut v2 = v.clone();
+        v2.weather_config_row = Some("Alsace".into());
+        v2.surface_shares = Some([("Tarmac".to_string(), 1.0f32)].into_iter().collect());
+        v2.sector_surfaces = Some(vec!["Tarmac".into(); 3]);
+        let back: VariantCard = serde_json::from_str(&serde_json::to_string(&v2).unwrap()).unwrap();
+        assert_eq!(back, v2);
+        // a field this version does not know is ignored (forward compatibility, spec section 9)
+        let mut val = serde_json::to_value(&v2).unwrap();
+        val["some_future_field"] = serde_json::json!({"x": 1});
+        let _: VariantCard = serde_json::from_value(val).unwrap();
+    }
 }

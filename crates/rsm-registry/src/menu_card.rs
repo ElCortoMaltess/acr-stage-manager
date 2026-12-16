@@ -304,6 +304,20 @@ pub struct VariantCard {
     pub map_small_row: Option<String>,
     #[serde(default)]
     pub elevation_map_row: Option<String>,
+    /// Optional `DT_TracksVariants.WeatherConfig` row (a `WeatherTrackConfigs` row name such as `Alsace`).
+    /// When absent, the merger copies WeatherConfig from the surface template row.
+    /// The name must be a WeatherConfig row used by a stock variant; an unknown name is an error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weather_config_row: Option<String>,
+    /// Optional share of each road surface for mixed stages, as fractions summing to 1
+    /// (e.g. `{"Tarmac": 0.8, "Gravel": 0.2}`). Keys are game `SurfaceTypes` rows (`Tarmac`, `Gravel`,
+    /// `Snow`; case-insensitive). When absent, `SurfaceTypes` is copied from the surface template row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_shares: Option<std::collections::BTreeMap<String, f32>>,
+    /// Optional road surface of each sector, one per `sectors_km` entry (e.g. `["Tarmac", "Gravel", "Tarmac"]`).
+    /// When absent, every sector takes the surface template row's sector surface.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sector_surfaces: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

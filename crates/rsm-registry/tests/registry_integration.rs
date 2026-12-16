@@ -106,6 +106,9 @@ fn sample_stage(
                 lobby_variant_image_row: Some(lobby_row.clone()),
                 map_small_row: Some(mapsmall_row.clone()),
                 elevation_map_row: Some(elev_row.clone()),
+                weather_config_row: None,
+                surface_shares: None,
+                sector_surfaces: None,
             }],
             tracks_textures: vec![
                 TextureEntry {

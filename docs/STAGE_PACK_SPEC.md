@@ -205,6 +205,14 @@ Every stage pack carries three distinct version fields in `manifest.json`:
 - **UI textures live inside the stage pack:** Every `package_path` in `tracks_textures`, `location_logo`, and `location_background` MUST reside under `/Game/RSM/<RallyId>/<StageId>/UI/...` inside the stage's own `.ucas`/`.utoc` — never inside `zz_rsm_registry_P`.
 - **Plain display texts** use `HistoryType: "Base"` (no string table required).
 
+### Surface and weather of a variant (Stage Manager v0.1.2+)
+- `DT_TracksVariants.SurfaceTypes`, `CarSetupDefaultSurfaceType`, `TireCompounds`, the sector `SurfaceType` and **`WeatherConfig`** are copied from the `surface_template_row`. Before v0.1.2 `WeatherConfig` was not copied and stayed the base `template_row`'s value (a tarmac stage built on the Welsh gravel host got the Welsh weather).
+- Optional `variants[].weather_config_row` overrides `WeatherConfig` (a `WeatherTrackConfigs` row: `Alsace`, `Greece`, `Livigno`, `MonteCarlo`, `Sweden`, `Wales`). The name must be one a stock variant uses; an unknown name stops the install with an error naming it.
+- Optional `variants[].surface_shares` (`{"Tarmac": 0.8, "Gravel": 0.2}`, fractions summing to 1) writes `SurfaceTypes` for mixed stages, main surface first, scaled to the template's total (100). The surface of the `surface_template_row` (car setup, tyres) must not have a smaller share than another surface.
+- Optional `variants[].sector_surfaces` gives one `SurfaceTypes` row per `sectors_km` entry. Every name must have a share in `surface_shares` (or be the template's surface when `surface_shares` is absent).
+- Older Stage Managers ignore these three fields (§7) and install the pack as before.
+- Weather the registry does NOT control: the sky, sun position, date / latitude lighting and weather actors of the host level (`level.template_row`'s world). The weather mix (`WeatherTypesDistribution`) and `OptimalAirTemperature` come from `track.template_row` (`DT_Tracks`); the weekend start time and weather options come from the stock `<Surface>Weekend*` calendar presets.
+
 ### 5.1 JSON Schema (Draft 2020-12)
 
 ```json
@@ -293,7 +301,19 @@ Every stage pack carries three distinct version fields in `manifest.json`:
           "variant_image_row": { "type": "string", "pattern": "^[A-Za-z0-9_]{3,80}$" },
           "lobby_variant_image_row": { "type": "string", "pattern": "^[A-Za-z0-9_]{3,80}$" },
           "map_small_row": { "type": "string", "pattern": "^[A-Za-z0-9_]{3,80}$" },
-          "elevation_map_row": { "type": "string", "pattern": "^[A-Za-z0-9_]{3,80}$" }
+          "elevation_map_row": { "type": "string", "pattern": "^[A-Za-z0-9_]{3,80}$" },
+          "weather_config_row": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "surface_shares": {
+            "type": "object",
+            "minProperties": 1,
+            "additionalProperties": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 }
+          },
+          "sector_surfaces": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 16,
+            "items": { "type": "string", "minLength": 1, "maxLength": 32 }
+          }
         }
       }
     },

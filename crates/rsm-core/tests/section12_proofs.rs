@@ -120,6 +120,9 @@ fn make_card(
             lobby_variant_image_row: Some(format!("{variant_row}_Lobby")),
             map_small_row: Some(format!("{variant_row}_VariantMap")),
             elevation_map_row: Some(format!("{variant_row}_Elevation")),
+            weather_config_row: None,
+            surface_shares: None,
+            sector_surfaces: None,
         }],
         tracks_textures: vec![
             TextureEntry {
