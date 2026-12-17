@@ -70,7 +70,7 @@ fn main() {
   <assemblyIdentity
     type="win32"
     name="RallyStudioMaker.RSMStageManager"
-    version="0.1.2.0"
+    version="0.1.3.0"
     processorArchitecture="amd64"/>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
@@ -92,8 +92,8 @@ fn main() {
         r#"1 ICON "{ico_escaped}"
 1 24 "{manifest_escaped}"
 1 VERSIONINFO
-FILEVERSION 0,1,2,0
-PRODUCTVERSION 0,1,2,0
+FILEVERSION 0,1,3,0
+PRODUCTVERSION 0,1,3,0
 BEGIN
     BLOCK "StringFileInfo"
     BEGIN
@@ -101,12 +101,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Rally Studio Maker"
             VALUE "FileDescription", "RSM Stage Manager"
-            VALUE "FileVersion", "0.1.2"
+            VALUE "FileVersion", "0.1.3"
             VALUE "InternalName", "rsm-manager"
             VALUE "LegalCopyright", "MIT License - Rally Studio Maker"
             VALUE "OriginalFilename", "rsm-manager.exe"
             VALUE "ProductName", "RSM Stage Manager"
-            VALUE "ProductVersion", "0.1.2"
+            VALUE "ProductVersion", "0.1.3"
             VALUE "Comments", "Portable mod manager for Assetto Corsa Rally (.rsmstage)"
         END
     END

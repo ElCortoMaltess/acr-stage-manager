@@ -38,7 +38,7 @@ Because Unreal Engine mounts only the highest-priority override for each DataTab
 
 ## Call to ACR Modders
 
-Version **v0.1.1** uses `RSM` / `.rsmstage` naming inherited from the original Rally Studio Maker workflow.
+Version **v0.1.3** uses `RSM` / `.rsmstage` naming inherited from the original Rally Studio Maker workflow.
 
 This repository is intentionally open-source under the **MIT license** so the ACR modding community does not end up fragmented across incompatible installers. We would love to collaborate with other ACR stage makers and tool authors to standardize on a **community-neutral pack format and namespace** (for example `.acrstage` and a neutral `/Game/CustomStages/...` or community prefix) for **v1.0**.
 
