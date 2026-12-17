@@ -15,9 +15,10 @@ use crate::journal::{
     RecoveryReport, Transaction,
 };
 use crate::pack::{
-    extract_entry_to_file_bounded, hash_file, read_contact_sheet_from_rsmstage,
-    read_menu_card_from_rsmstage, validate_rsmstage, validate_stage_triplet_paths, PackKind,
-    RecipeSpec, StageManifest,
+    extract_entry_to_file_bounded, hash_file, hash_file_with_progress,
+    read_contact_sheet_from_rsmstage, read_menu_card_from_rsmstage, validate_rsmstage_with_progress,
+    validate_stage_triplet_paths, PackKind, ProgressFn, RecipeSpec, StageManifest, ValidateOptions,
+    ValidatedPack,
 };
 use crate::signing::SignatureStatus;
 use crate::trust_catalog::load_cached_trust_catalog;
@@ -209,6 +210,72 @@ pub struct RebuildReport {
     pub warnings: Vec<String>,
 }
 
+/// Result of one full pack check: the validated contents plus the SHA-256 of the whole file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InspectedPack {
+    pub validated: ValidatedPack,
+    /// SHA-256 (hex) of the whole `.rsmstage` file, used for the trust catalog.
+    pub outer_sha256: String,
+    /// Size in bytes of the whole `.rsmstage` file.
+    pub file_size: u64,
+}
+
+/// See [`StageManager::inspect_pack`]. Free function so it can run without a game folder.
+pub fn inspect_pack_file(pack_path: &Path, progress: ProgressFn<'_>) -> Result<InspectedPack> {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtOrd};
+    let file_size = fs::metadata(pack_path)?.len().max(1);
+    let cancel = AtomicBool::new(false);
+    let outer_done = AtomicU64::new(0);
+    let inner_frac_milli = AtomicU64::new(0);
+    // Report the slower of the two passes, in bytes of the pack file.
+    let report = || -> bool {
+        if cancel.load(AtOrd::Relaxed) {
+            return false;
+        }
+        let outer = outer_done.load(AtOrd::Relaxed).min(file_size);
+        let inner = inner_frac_milli.load(AtOrd::Relaxed).min(1_000_000);
+        let inner_bytes = ((file_size as u128 * inner as u128) / 1_000_000) as u64;
+        let ok = progress(outer.min(inner_bytes), file_size);
+        if !ok {
+            cancel.store(true, AtOrd::Relaxed);
+        }
+        ok
+    };
+    std::thread::scope(|s| {
+        let outer = s.spawn(|| {
+            hash_file_with_progress(pack_path, |n| {
+                outer_done.fetch_add(n, AtOrd::Relaxed);
+                report()
+            })
+        });
+        let validated = validate_rsmstage_with_progress(
+            pack_path,
+            ValidateOptions::default(),
+            &|done, total| {
+                let frac = if total == 0 {
+                    1_000_000
+                } else {
+                    ((done as u128 * 1_000_000) / total as u128) as u64
+                };
+                inner_frac_milli.store(frac, AtOrd::Relaxed);
+                report()
+            },
+        );
+        if validated.is_err() {
+            cancel.store(true, AtOrd::Relaxed);
+        }
+        let outer = outer.join().expect("pack hash thread panicked");
+        let validated = validated?;
+        let (_, outer_sha256) = outer?;
+        Ok(InspectedPack {
+            validated,
+            outer_sha256,
+            file_size: fs::metadata(pack_path)?.len(),
+        })
+    })
+}
+
+
 /// Core Stage Manager engine coordinating validation, conflict checks, crash-safe journaling,
 /// and pure-Rust `zz_rsm_registry_P` rebuilding.
 pub struct StageManager {
@@ -282,6 +349,34 @@ impl StageManager {
         catalog.evaluate_pack(&outer_sha256, current_status)
     }
 
+    /// Same as [`Self::evaluate_pack_trust`] when the SHA-256 of the whole pack file is already known
+    /// (computed in parallel with the content check by [`Self::inspect_pack`]).
+    pub fn evaluate_pack_trust_for_sha(
+        &self,
+        outer_sha256: &str,
+        current_status: SignatureStatus,
+    ) -> Result<SignatureStatus> {
+        let Some(catalog) = load_cached_trust_catalog(&self.trust_dir()) else {
+            return Ok(current_status);
+        };
+        catalog.evaluate_pack(outer_sha256, current_status)
+    }
+
+    /// Run the full pack check ONCE: every content check of `validate_rsmstage` plus the SHA-256
+    /// of the whole file (for the trust catalog), both at the same time on separate threads.
+    /// `progress(done, total)` is called often (from either thread); returning `false` cancels
+    /// both with [`RsmError::Cancelled`]. Before 0.1.3 the Manager ran these as 2-3 separate full
+    /// passes over the pack on the UI thread.
+    pub fn inspect_pack(&self, pack_path: &Path, progress: ProgressFn<'_>) -> Result<InspectedPack> {
+        inspect_pack_file(pack_path, progress)
+    }
+
+    /// Build the install / update preview from an already inspected pack (no file re-read).
+    /// The trust catalog is evaluated now, so a catalog refreshed since the check still counts.
+    pub fn preview_install_from_inspected(&self, inspected: &InspectedPack) -> Result<ActionPreview> {
+        self.preview_from_inspected(inspected, None)
+    }
+
     fn card_path(&self, stage_id: &str) -> PathBuf {
         self.cards_dir().join(format!("{stage_id}.json"))
     }
@@ -336,8 +431,20 @@ impl StageManager {
         pack_path: &Path,
         forced_op: Option<OperationKind>,
     ) -> Result<ActionPreview> {
-        let validated = validate_rsmstage(pack_path)?;
-        let signature_status = self.evaluate_pack_trust(pack_path, validated.signature_status)?;
+        let inspected = self.inspect_pack(pack_path, &|_, _| true)?;
+        self.preview_from_inspected(&inspected, forced_op)
+    }
+
+    fn preview_from_inspected(
+        &self,
+        inspected: &InspectedPack,
+        forced_op: Option<OperationKind>,
+    ) -> Result<ActionPreview> {
+        let validated = &inspected.validated;
+        let signature_status = self.evaluate_pack_trust_for_sha(
+            &inspected.outer_sha256,
+            validated.signature_status.clone(),
+        )?;
         let manifest = &validated.manifest;
         let installed = self.list_installed()?;
         let existing = installed
@@ -453,7 +560,7 @@ impl StageManager {
             utoc_files_checked: validated.utoc_files_checked,
             pack_kind: validated.pack_kind,
             recipe_tools_guidance,
-            terrain_accuracy: validated.terrain_accuracy,
+            terrain_accuracy: validated.terrain_accuracy.clone(),
         })
     }
 
@@ -769,8 +876,11 @@ impl StageManager {
     ) -> Result<InstallReport> {
         self.check_game_lock()?;
 
-        let validated = validate_rsmstage(pack_path)?;
-        let signature_status = self.evaluate_pack_trust(pack_path, validated.signature_status)?;
+        // Full check again right before writing (never skipped, never taken from a cache).
+        let inspected = self.inspect_pack(pack_path, &|_, _| true)?;
+        let validated = inspected.validated;
+        let signature_status =
+            self.evaluate_pack_trust_for_sha(&inspected.outer_sha256, validated.signature_status)?;
         let manifest = validated.manifest;
         let channel = validated.channel;
         let menu_art_approval = validated.menu_art_approval;

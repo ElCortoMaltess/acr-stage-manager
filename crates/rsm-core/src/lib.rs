@@ -7,6 +7,7 @@ pub mod manager;
 pub mod pack;
 pub mod signing;
 pub mod trust_catalog;
+pub mod verify_cache;
 
 pub use approval::{MenuArtApproval, StageChannel};
 pub use error::{Result, RsmError};

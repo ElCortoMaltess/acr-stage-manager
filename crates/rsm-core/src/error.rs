@@ -86,6 +86,9 @@ pub enum RsmError {
         missing_tools: String,
         guidance: String,
     },
+
+    #[error("pack check cancelled by the user")]
+    Cancelled,
 }
 
 pub type Result<T> = std::result::Result<T, RsmError>;
