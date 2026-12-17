@@ -148,6 +148,44 @@ pub struct JournalRecoveryView {
     pub detail: String,
 }
 
+/// What the quick look (zip directory + small members, no hashing) found. NOT checked yet.
+#[derive(Debug, Clone)]
+pub struct PeekSummary {
+    pub stage_name: String,
+    pub rally_name: String,
+    pub maker_name: String,
+    /// e.g. `v1.0 \u{b7} b25-20261203-0550`
+    pub incoming_version: String,
+    pub surface: Option<String>,
+    pub length_km: Option<f32>,
+    /// Relation to the installed copy of the same stage (None = not installed).
+    pub version_change: VersionChangeKind,
+    pub installed_version: Option<String>,
+    /// Card picture decoded off the UI thread (None = pack has none / still loading).
+    pub card_image: Option<std::sync::Arc<egui::ColorImage>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpeningPhase {
+    /// File name + size known, reading the zip directory.
+    Reading,
+    /// Full check running (progress below).
+    Checking,
+}
+
+#[derive(Debug, Clone)]
+pub struct OpeningPackView {
+    pub file_name: String,
+    pub file_size: u64,
+    pub phase: OpeningPhase,
+    pub peek: Option<PeekSummary>,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    /// Smoothed read + check speed, bytes per second (0 = not known yet).
+    pub bytes_per_sec: f64,
+    pub queue_remaining: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct BrokenPackView {
     pub file_name: String,
@@ -182,6 +220,8 @@ pub enum ScreenState {
     JournalRecovery(JournalRecoveryView),
     LegacyConflict(LegacyConflictView),
     BrokenPack(BrokenPackView),
+    /// A dropped / opened pack: shown at once, real card after ~1 ms, full check in background.
+    OpeningPack(OpeningPackView),
     SelfCheckFailed {
         reason: String,
     },
@@ -218,6 +258,8 @@ pub struct AppViewState {
     pub deep_link_stage_id: Option<String>,
     /// Modal guidance when a clean-room `pack_kind: "recipe"` pack needs local user tools (`retoc`/`usmap`).
     pub recipe_tools_modal: Option<(String, String, PathBuf)>,
+    /// File names currently dragged over the window (drop zone overlay). Empty = no drag.
+    pub drop_hover_files: Vec<String>,
 }
 
 impl Default for AppViewState {
@@ -252,6 +294,7 @@ impl Default for AppViewState {
             catalog_surface_filter: None,
             deep_link_stage_id: None,
             recipe_tools_modal: None,
+            drop_hover_files: Vec::new(),
         }
     }
 }
@@ -301,6 +344,7 @@ fn base_detected_state() -> AppViewState {
         catalog_surface_filter: None,
         deep_link_stage_id: None,
         recipe_tools_modal: None,
+        drop_hover_files: Vec::new(),
     }
 }
 
@@ -1020,6 +1064,113 @@ pub fn all_screenshot_fixtures() -> Vec<(&'static str, AppViewState)> {
         fixtures.push(("23_low_accuracy_terrain", s));
     }
 
+
+    // 24-29 (0.1.3): opening a pack - instant skeleton, real card + live check, drop zone, plain errors.
+    let fixture_card = {
+        let (w, h) = (320usize, 180usize);
+        let mut px = Vec::with_capacity(w * h);
+        for y in 0..h {
+            for x in 0..w {
+                let sky = y < h * 9 / 20;
+                let road = (x as i32 - (w as i32 / 2 + (y as i32 - 90) / 2)).abs() < (y as i32 - 70).max(0) / 2;
+                let c = if sky {
+                    egui::Color32::from_rgb(170 - (y as u8 / 2), 190 - (y as u8 / 3), 215)
+                } else if road {
+                    egui::Color32::from_rgb(96, 92, 88)
+                } else {
+                    egui::Color32::from_rgb(70 + (x % 7) as u8, 104 + (y % 5) as u8, 52)
+                };
+                px.push(c);
+            }
+        }
+        std::sync::Arc::new(egui::ColorImage { size: [w, h], pixels: px })
+    };
+    let peek = |change: VersionChangeKind, installed: Option<&str>| PeekSummary {
+        stage_name: "SS2 Espalion".to_string(),
+        rally_name: "Rives d'Olt".to_string(),
+        maker_name: "El Corto Maltese".to_string(),
+        incoming_version: "v0.4 \u{00b7} b4-20261217-1530".to_string(),
+        surface: Some("TARMAC".to_string()),
+        length_km: Some(9.8),
+        version_change: change,
+        installed_version: installed.map(str::to_string),
+        card_image: Some(fixture_card.clone()),
+    };
+    {
+        let mut s = base_detected_state();
+        s.screen = ScreenState::OpeningPack(OpeningPackView {
+            file_name: "rives-d-olt-ss2-espalion_4.rsmstage".to_string(),
+            file_size: 2_827_466_473,
+            phase: OpeningPhase::Reading,
+            peek: None,
+            bytes_done: 0,
+            bytes_total: 2_827_466_473,
+            bytes_per_sec: 0.0,
+            queue_remaining: 0,
+        });
+        fixtures.push(("24_opening_skeleton", s));
+    }
+    {
+        let mut s = base_detected_state();
+        s.screen = ScreenState::OpeningPack(OpeningPackView {
+            file_name: "rives-d-olt-ss2-espalion_4.rsmstage".to_string(),
+            file_size: 2_827_466_473,
+            phase: OpeningPhase::Checking,
+            peek: Some(peek(VersionChangeKind::NewInstall, None)),
+            bytes_done: 1_216_000_000,
+            bytes_total: 2_827_466_473,
+            bytes_per_sec: 1_047_000_000.0,
+            queue_remaining: 1,
+        });
+        fixtures.push(("25_opening_checking_new", s));
+    }
+    {
+        let mut s = base_detected_state();
+        s.screen = ScreenState::OpeningPack(OpeningPackView {
+            file_name: "rives-d-olt-ss2-espalion_4.rsmstage".to_string(),
+            file_size: 2_827_466_473,
+            phase: OpeningPhase::Checking,
+            peek: Some(peek(VersionChangeKind::Upgrade, Some("v0.3 (b3)"))),
+            bytes_done: 2_400_000_000,
+            bytes_total: 2_827_466_473,
+            bytes_per_sec: 1_030_000_000.0,
+            queue_remaining: 0,
+        });
+        fixtures.push(("26_opening_checking_update", s));
+    }
+    {
+        let mut s = base_detected_state();
+        s.screen = ScreenState::OpeningPack(OpeningPackView {
+            file_name: "rives-d-olt-ss2-espalion_4.rsmstage".to_string(),
+            file_size: 2_827_466_473,
+            phase: OpeningPhase::Checking,
+            peek: Some(peek(VersionChangeKind::Downgrade, Some("v0.5 (b5)"))),
+            bytes_done: 300_000_000,
+            bytes_total: 2_827_466_473,
+            bytes_per_sec: 990_000_000.0,
+            queue_remaining: 0,
+        });
+        fixtures.push(("27_opening_checking_older", s));
+    }
+    {
+        let mut s = base_detected_state();
+        s.drop_hover_files = vec!["rives-d-olt-ss2-espalion_4.rsmstage".to_string()];
+        fixtures.push(("28_drop_hover", s));
+    }
+    {
+        let mut s = base_detected_state();
+        s.drop_hover_files = vec!["holiday_photo.jpg".to_string()];
+        fixtures.push(("29_drop_hover_not_a_pack", s));
+    }
+    {
+        let mut s = base_detected_state();
+        s.screen = ScreenState::BrokenPack(BrokenPackView {
+            file_name: "rives-d-olt-ss2-espalion_4.rsmstage".to_string(),
+            technical_reason: "size mismatch for 'stage/zz_rsm_rsmtest_rivesdoltss2espaliont4_P.ucas': expected 2826463588 bytes, got 1048576000 bytes".to_string(),
+            is_signature_tampered: false,
+        });
+        fixtures.push(("30_broken_pack_incomplete", s));
+    }
     fixtures
 }
 

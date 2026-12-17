@@ -3,8 +3,11 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 use std::thread;
+use std::time::Instant;
 
 use egui::{
     Align, Color32, ColorImage, CornerRadius, Frame, Key, Layout, Margin, Modifiers, Pos2, Rect,
@@ -14,11 +17,12 @@ use rsm_core::approval::StageChannel;
 use rsm_core::fixed_block::{self, creator_line_str, kofi_cta_str, kofi_qr_png_bytes, kofi_url_str};
 use rsm_core::game::{detect_acr_install, find_running_acr_process, scan_mods_dir};
 use rsm_core::journal::OperationKind;
-use rsm_core::manager::{available_disk_space, StageManager};
+use rsm_core::manager::{available_disk_space, inspect_pack_file, InspectedPack, StageManager};
 use rsm_core::pack::{
-    read_contact_sheet_from_rsmstage, read_manifest_from_rsmstage, read_menu_card_from_rsmstage,
-    validate_rsmstage, BuildNumber, PackKind,
+    peek_rsmstage, read_contact_sheet_from_rsmstage, read_manifest_from_rsmstage,
+    read_menu_card_from_rsmstage, BuildNumber, PackKind, PackPeek,
 };
+use rsm_core::verify_cache::{PackFingerprint, VerifyCache};
 use rsm_core::signing::SignatureStatus;
 use rsm_core::TerrainAccuracy;
 use rsm_registry::{MenuCard, SurfacePreset};
@@ -36,9 +40,9 @@ use crate::settings::{
 };
 use crate::state::{
     format_gb, ActionPreviewView, AppViewState, BrokenPackView, ForeignStageView,
-    JournalRecoveryView, LegacyConflictView, ModConflictBanner, PreviewFileRow, ProgressView,
-    RebuildPromptView, ScreenState, StageRowView, SuccessBanner, UnsupportedVersionBanner,
-    VersionChangeKind,
+    JournalRecoveryView, LegacyConflictView, ModConflictBanner, OpeningPackView, OpeningPhase,
+    PeekSummary, PreviewFileRow, ProgressView, RebuildPromptView, ScreenState, StageRowView,
+    SuccessBanner, UnsupportedVersionBanner, VersionChangeKind,
 };
 use crate::theme::{
     compact_button, draw_dashed_rect, draw_drop_arrow, draw_tick, draw_tricolour_bar, font_black,
@@ -108,6 +112,172 @@ enum WorkerEvent {
     Finished(WorkerOutcome),
 }
 
+/// Messages from the "open a pack" worker (0.1.3: nothing heavy runs on the UI thread).
+enum OpenEvent {
+    /// Quick look done (~1 ms): card data, picture decoded off the UI thread.
+    Peek(Box<PackPeek>, Option<Arc<ColorImage>>),
+    PeekFailed(rsm_core::RsmError),
+    Progress { done: u64, total: u64 },
+    /// Full check finished. `from_cache` = same file (path, size, date) passed before.
+    Checked {
+        result: rsm_core::Result<InspectedPack>,
+        from_cache: bool,
+    },
+}
+
+/// Worker body for opening a pack: quick look first, then the verified-pack cache, then the
+/// full check with throttled progress. Never touches the game folder.
+fn run_open_worker(
+    pack_path: &Path,
+    cache: &VerifyCache,
+    cancel: &AtomicBool,
+    tx: &mpsc::Sender<OpenEvent>,
+) {
+    let fingerprint = PackFingerprint::of(pack_path).ok();
+    match peek_rsmstage(pack_path) {
+        Ok(peek) => {
+            let img = peek.card_image.as_deref().and_then(decode_card_image);
+            let _ = tx.send(OpenEvent::Peek(Box::new(peek), img));
+        }
+        Err(e) => {
+            let _ = tx.send(OpenEvent::PeekFailed(e));
+            return;
+        }
+    }
+    if cancel.load(AtomicOrdering::Relaxed) {
+        let _ = tx.send(OpenEvent::Checked {
+            result: Err(rsm_core::RsmError::Cancelled),
+            from_cache: false,
+        });
+        return;
+    }
+    if let Some(fp) = &fingerprint {
+        if let Some(hit) = cache.lookup(fp) {
+            let _ = tx.send(OpenEvent::Checked {
+                result: Ok(hit),
+                from_cache: true,
+            });
+            return;
+        }
+    }
+    let last_sent = std::sync::Mutex::new(Instant::now() - std::time::Duration::from_secs(1));
+    let progress_tx = std::sync::Mutex::new(tx.clone());
+    let result = inspect_pack_file(pack_path, &|done, total| {
+        if cancel.load(AtomicOrdering::Relaxed) {
+            return false;
+        }
+        if let Ok(mut last) = last_sent.lock() {
+            if last.elapsed().as_millis() >= 40 || done >= total {
+                *last = Instant::now();
+                if let Ok(t) = progress_tx.lock() {
+                    let _ = t.send(OpenEvent::Progress { done, total });
+                }
+            }
+        }
+        true
+    });
+    if let (Ok(inspected), Some(fp)) = (&result, &fingerprint) {
+        let _ = cache.store(pack_path, fp, inspected);
+    }
+    let _ = tx.send(OpenEvent::Checked {
+        result,
+        from_cache: false,
+    });
+}
+
+/// Biggest card picture decoded for the preview (pixels per side); larger ones are skipped.
+const MAX_CARD_IMAGE_SIDE: u32 = 4096;
+
+fn decode_card_image(bytes: &[u8]) -> Option<Arc<ColorImage>> {
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let (w, h) = reader.into_dimensions().ok()?;
+    if w == 0 || h == 0 || w > MAX_CARD_IMAGE_SIDE || h > MAX_CARD_IMAGE_SIDE {
+        return None;
+    }
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_CARD_IMAGE_SIDE);
+    limits.max_image_height = Some(MAX_CARD_IMAGE_SIDE);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    let img = reader.decode().ok()?.to_rgba8();
+    let size = [img.width() as usize, img.height() as usize];
+    Some(Arc::new(ColorImage::from_rgba_unmultiplied(size, img.as_raw())))
+}
+
+fn format_short_version(label: Option<&str>, bn: &str) -> String {
+    let short_b = bn.split('-').next().unwrap_or(bn);
+    match label.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(l) if l.starts_with('v') || l.starts_with('V') => format!("{l} ({short_b})"),
+        Some(l) => format!("v{l} ({short_b})"),
+        None => bn.to_string(),
+    }
+}
+
+fn format_full_version(label: Option<&str>, bn: &str) -> String {
+    match label.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(l) if l.starts_with('v') || l.starts_with('V') => format!("{l} \u{00b7} {bn}"),
+        Some(l) => format!("v{l} \u{00b7} {bn}"),
+        None => bn.to_string(),
+    }
+}
+
+/// Plain words for a rejected pack: (what is wrong, what to do). The exact technical reason is
+/// still shown below it.
+pub fn plain_words_for_pack_error(technical: &str) -> (&'static str, &'static str) {
+    let t = technical.to_ascii_lowercase();
+    if t.contains("signature") {
+        (
+            "The pack's maker signature does not match its contents: it was changed after it was signed.",
+            "Do not install it. Download the pack again from the maker's own page.",
+        )
+    } else if t.contains("revoked") {
+        (
+            "This exact pack was withdrawn by Rally Studio Maker (it is on the revoked list).",
+            "Get the newest version of the stage from the maker.",
+        )
+    } else if t.contains("size mismatch") {
+        (
+            "The pack is incomplete: a file inside it is shorter or longer than it should be. Usually the download stopped early.",
+            "Download the pack again and wait until the download is fully finished.",
+        )
+    } else if t.contains("integrity check failed") || t.contains("checksum") || t.contains("invalid checksum") {
+        (
+            "A file inside the pack is damaged: its contents do not match the fingerprint the maker recorded.",
+            "Download the pack again. If it happens again, tell the maker.",
+        )
+    } else if t.contains("archive entry mismatch") || t.contains("missing") {
+        (
+            "The pack is missing a file it needs, or holds a file it should not.",
+            "Download the pack again, or ask the maker for a fixed build.",
+        )
+    } else if t.contains("zip") || t.contains("invalid manifest") || t.contains("json error") {
+        (
+            "This file is not a complete stage pack: it could not be opened as one.",
+            "Check that you picked the .rsmstage file itself, then download it again.",
+        )
+    } else if t.contains("sandbox") || t.contains("unsafe") || t.contains("disallowed") {
+        (
+            "The pack contains files a stage pack is not allowed to carry, so it is blocked for your game's safety.",
+            "Do not install it. Contact the maker.",
+        )
+    } else if t.contains("i/o error") {
+        (
+            "The file could not be read. It may have been moved, renamed or still be downloading.",
+            "Check the file is fully downloaded, then open it again.",
+        )
+    } else {
+        (
+            "The pack did not pass the Manager's safety checks.",
+            "Download the pack again, or ask the maker for a fixed build.",
+        )
+    }
+}
+
 pub struct RsmManagerApp {
     pub state: AppViewState,
     pub settings: AppSettings,
@@ -122,6 +292,11 @@ pub struct RsmManagerApp {
     pending_pack_queue: VecDeque<PathBuf>,
     worker_rx: Option<Receiver<WorkerEvent>>,
     catalog_refresh_rx: Option<Receiver<CommunityCatalogSnapshot>>,
+    /// Running "open a pack" worker.
+    open_rx: Option<Receiver<OpenEvent>>,
+    open_cancel: Option<Arc<AtomicBool>>,
+    open_path: Option<PathBuf>,
+    open_started: Option<Instant>,
 }
 
 fn is_rsmstage_file(path: &Path) -> bool {
@@ -253,6 +428,10 @@ impl RsmManagerApp {
             pending_pack_queue: VecDeque::new(),
             worker_rx: None,
             catalog_refresh_rx: None,
+            open_rx: None,
+            open_cancel: None,
+            open_path: None,
+            open_started: None,
         };
 
         if let Err(err) = fixed_block::verify_fixed_block() {
@@ -368,6 +547,10 @@ impl RsmManagerApp {
             pending_pack_queue: VecDeque::new(),
             worker_rx: None,
             catalog_refresh_rx: None,
+            open_rx: None,
+            open_cancel: None,
+            open_path: None,
+            open_started: None,
         }
     }
 
@@ -767,29 +950,227 @@ impl RsmManagerApp {
         });
     }
 
+    /// Open a dropped / picked pack. Returns at once: the screen switches to `OpeningPack`
+    /// (file name + size) in the same frame; a worker thread reads the card (~1 ms) and runs
+    /// the full check with progress. Nothing heavy runs on the UI thread.
     fn open_pack_preview(&mut self, pack_path: PathBuf) {
+        if self.stage_manager().is_none() {
+            return;
+        }
+        self.cancel_opening(false);
+        let file_name = pack_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("pack.rsmstage")
+            .to_string();
+        let file_size = std::fs::metadata(&pack_path).map(|m| m.len()).unwrap_or(0);
+        self.state.success_banner = None;
+        self.state.screen = ScreenState::OpeningPack(OpeningPackView {
+            file_name,
+            file_size,
+            phase: OpeningPhase::Reading,
+            peek: None,
+            bytes_done: 0,
+            bytes_total: file_size,
+            bytes_per_sec: 0.0,
+            queue_remaining: self.pending_pack_queue.len(),
+        });
+
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.open_rx = Some(rx);
+        self.open_cancel = Some(cancel.clone());
+        self.open_path = Some(pack_path.clone());
+        self.open_started = Some(Instant::now());
+        let cache = VerifyCache::new(&app_data_dir());
+        let headless = self.headless_mode;
+        let job = move || run_open_worker(&pack_path, &cache, &cancel, &tx);
+        if headless {
+            // Headless tests: run inline so results are deterministic.
+            job();
+        } else {
+            thread::spawn(job);
+        }
+    }
+
+    /// Stop the running "open a pack" worker (if any). `to_list` = go back to the stage list.
+    fn cancel_opening(&mut self, to_list: bool) {
+        if let Some(c) = self.open_cancel.take() {
+            c.store(true, AtomicOrdering::Relaxed);
+        }
+        let was_open = self.open_rx.take().is_some();
+        self.open_path = None;
+        self.open_started = None;
+        if to_list && was_open {
+            self.pending_pack_queue.clear();
+            self.state.screen = ScreenState::StageList;
+            self.state.status_note = Some(
+                "Check stopped. Nothing was written to your game folder.".to_string(),
+            );
+        }
+    }
+
+    fn peek_summary(&self, peek: &PackPeek, card_image: Option<Arc<ColorImage>>) -> PeekSummary {
+        let m = &peek.manifest;
+        let existing = self
+            .state
+            .stages
+            .iter()
+            .find(|s| s.stage_id == m.stage_id && !s.is_legacy);
+        let (version_change, installed_version) = match existing {
+            Some(ex) => {
+                let kind = match ex.build_number.parse::<BuildNumber>() {
+                    Ok(old_bn) => match m.build_number.cmp(&old_bn) {
+                        Ordering::Greater => VersionChangeKind::Upgrade,
+                        Ordering::Less => VersionChangeKind::Downgrade,
+                        Ordering::Equal => VersionChangeKind::ReinstallSame,
+                    },
+                    Err(_) => VersionChangeKind::Upgrade,
+                };
+                (
+                    kind,
+                    Some(format_short_version(ex.display_label.as_deref(), &ex.build_number)),
+                )
+            }
+            None => (VersionChangeKind::NewInstall, None),
+        };
+        PeekSummary {
+            stage_name: m.stage_name.clone(),
+            rally_name: m.rally_name.clone(),
+            maker_name: m.maker_name.clone(),
+            incoming_version: format_full_version(
+                m.display_label.as_deref(),
+                &m.build_number.to_string(),
+            ),
+            surface: peek.menu_card.as_ref().and_then(surface_label_from_card),
+            length_km: peek
+                .menu_card
+                .as_ref()
+                .and_then(|c| c.variants.first().map(|v| v.length_km)),
+            version_change,
+            installed_version,
+            card_image,
+        }
+    }
+
+    fn poll_opening(&mut self, ctx: &egui::Context) {
+        if self.open_rx.is_some() && !matches!(self.state.screen, ScreenState::OpeningPack(_)) {
+            // The user went to another screen: stop the check quietly.
+            self.cancel_opening(false);
+            return;
+        }
+        let Some(rx) = &self.open_rx else {
+            return;
+        };
+        let mut events = Vec::new();
+        loop {
+            match rx.try_recv() {
+                Ok(ev) => events.push(ev),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => break,
+            }
+        }
+        ctx.request_repaint();
+        for ev in events {
+            match ev {
+                OpenEvent::Peek(peek, img) => {
+                    let summary = self.peek_summary(&peek, img);
+                    if let ScreenState::OpeningPack(v) = &mut self.state.screen {
+                        v.peek = Some(summary);
+                        if v.phase == OpeningPhase::Reading {
+                            v.phase = OpeningPhase::Checking;
+                        }
+                    }
+                }
+                OpenEvent::PeekFailed(e) => {
+                    // The full check would fail the same way: say so now, plainly.
+                    let fname = self.opening_file_name();
+                    self.cancel_opening(false);
+                    self.pending_pack_queue.clear();
+                    self.state.screen = ScreenState::BrokenPack(BrokenPackView {
+                        file_name: fname,
+                        technical_reason: e.to_string(),
+                        is_signature_tampered: false,
+                    });
+                    return;
+                }
+                OpenEvent::Progress { done, total } => {
+                    let elapsed = self
+                        .open_started
+                        .map(|t| t.elapsed().as_secs_f64())
+                        .unwrap_or(0.0);
+                    if let ScreenState::OpeningPack(v) = &mut self.state.screen {
+                        v.bytes_done = done;
+                        v.bytes_total = total;
+                        if elapsed > 0.25 && done > 0 {
+                            let inst = done as f64 / elapsed;
+                            v.bytes_per_sec = if v.bytes_per_sec > 0.0 {
+                                v.bytes_per_sec * 0.8 + inst * 0.2
+                            } else {
+                                inst
+                            };
+                        }
+                        if v.phase == OpeningPhase::Reading {
+                            v.phase = OpeningPhase::Checking;
+                        }
+                    }
+                }
+                OpenEvent::Checked { result, from_cache } => {
+                    let path = self.open_path.clone();
+                    let fname = self.opening_file_name();
+                    self.open_rx = None;
+                    self.open_cancel = None;
+                    self.open_path = None;
+                    self.open_started = None;
+                    match (result, path) {
+                        (Ok(inspected), Some(path)) => {
+                            self.finish_pack_preview(path, inspected, from_cache);
+                        }
+                        (Err(rsm_core::RsmError::Cancelled), _) => {
+                            self.state.screen = ScreenState::StageList;
+                        }
+                        (Err(e), _) => {
+                            let is_sig_tampered = matches!(
+                                e,
+                                rsm_core::RsmError::SignatureTampered(_)
+                                    | rsm_core::RsmError::PackRevoked(_)
+                            );
+                            self.pending_pack_queue.clear();
+                            self.state.screen = ScreenState::BrokenPack(BrokenPackView {
+                                file_name: fname,
+                                technical_reason: e.to_string(),
+                                is_signature_tampered: is_sig_tampered,
+                            });
+                        }
+                        (Ok(_), None) => {}
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    fn opening_file_name(&self) -> String {
+        match &self.state.screen {
+            ScreenState::OpeningPack(v) => v.file_name.clone(),
+            _ => self
+                .open_path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or("pack.rsmstage")
+                .to_string(),
+        }
+    }
+
+    /// Second half of opening a pack, on the UI thread, after the full check passed:
+    /// build the Action Preview from the check result (no file re-read; ~2 ms).
+    fn finish_pack_preview(&mut self, pack_path: PathBuf, inspected: InspectedPack, from_cache: bool) {
+        let _ = from_cache;
         let Some(mgr) = self.stage_manager() else {
             return;
         };
-        let validated = match validate_rsmstage(&pack_path) {
-            Ok(v) => v,
-            Err(e) => {
-                let is_sig_tampered = matches!(e, rsm_core::RsmError::SignatureTampered(_));
-                let fname = pack_path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("pack.rsmstage")
-                    .to_string();
-                self.state.screen = ScreenState::BrokenPack(BrokenPackView {
-                    file_name: fname,
-                    technical_reason: e.to_string(),
-                    is_signature_tampered: is_sig_tampered,
-                });
-                return;
-            }
-        };
-
-        let preview = match mgr.preview_install(&pack_path) {
+        let preview = match mgr.preview_install_from_inspected(&inspected) {
             Ok(p) => p,
             Err(e) => {
                 let is_sig_tampered = matches!(
@@ -809,6 +1190,7 @@ impl RsmManagerApp {
                 return;
             }
         };
+        let validated = inspected.validated;
 
         let m = &validated.manifest;
 
@@ -1755,6 +2137,7 @@ impl RsmManagerApp {
         if !self.headless_mode {
             self.poll_worker(ctx);
         }
+        self.poll_opening(ctx);
 
         if let ScreenState::SelfCheckFailed { reason } = self.state.screen.clone() {
             self.render_self_check_failed(ctx, &reason);
@@ -1762,7 +2145,28 @@ impl RsmManagerApp {
         }
 
         // Drag-and-drop .rsmstage files (supports single or multi-file drop)
-        if !self.headless_mode && !self.state.game_running && self.state.game_root.is_some() {
+        let can_take_drop =
+            !self.state.game_running && self.state.game_root.is_some() && self.worker_rx.is_none();
+        if !self.headless_mode {
+            self.state.drop_hover_files = if can_take_drop {
+                ctx.input(|i| {
+                    i.raw
+                        .hovered_files
+                        .iter()
+                        .map(|f| {
+                            f.path
+                                .as_ref()
+                                .and_then(|p| p.file_name())
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_default()
+                        })
+                        .collect()
+                })
+            } else {
+                Vec::new()
+            };
+        }
+        if !self.headless_mode && can_take_drop {
             let dropped: Vec<PathBuf> = ctx.input(|i| {
                 i.raw
                     .dropped_files
@@ -1771,10 +2175,30 @@ impl RsmManagerApp {
                     .collect()
             });
             if !dropped.is_empty() {
-                for p in dropped {
+                let (packs, others): (Vec<PathBuf>, Vec<PathBuf>) = dropped
+                    .into_iter()
+                    .partition(|p| {
+                        p.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("rsmstage"))
+                    });
+                if !others.is_empty() {
+                    let names: Vec<String> = others
+                        .iter()
+                        .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+                        .collect();
+                    self.state.status_note = Some(format!(
+                        "Only .rsmstage stage packs can be added. Skipped: {}",
+                        names.join(", ")
+                    ));
+                }
+                for p in packs {
                     self.pending_pack_queue.push_back(p);
                 }
-                if !matches!(self.state.screen, ScreenState::ActionPreview(_)) {
+                if !matches!(
+                    self.state.screen,
+                    ScreenState::ActionPreview(_) | ScreenState::OpeningPack(_)
+                ) {
                     self.open_next_queued_pack();
                 }
             }
@@ -1791,6 +2215,8 @@ impl RsmManagerApp {
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
                 if self.contact_sheet_modal.is_some() {
                     self.contact_sheet_modal = None;
+                } else if matches!(self.state.screen, ScreenState::OpeningPack(_)) {
+                    self.cancel_opening(true);
                 } else if self.state.deep_link_stage_id.is_some() {
                     self.state.deep_link_stage_id = None;
                 } else if self.state.recipe_tools_modal.is_some() {
@@ -1866,7 +2292,7 @@ impl RsmManagerApp {
         }
 
         // 4. Main Dark Motorsport Stage Canvas (~79–81% of window width)
-        egui::CentralPanel::default()
+        let central_rect = egui::CentralPanel::default()
             .frame(
                 Frame::new()
                     .fill(BG_BASE)
@@ -1874,7 +2300,14 @@ impl RsmManagerApp {
             )
             .show(ctx, |ui| {
                 self.render_main_sheet(ui);
-            });
+            })
+            .response
+            .rect;
+
+        // 4b. Drop zone while files are dragged over the window (paint only: no layout jump)
+        if !self.state.drop_hover_files.is_empty() {
+            self.render_drop_overlay(ctx, central_rect);
+        }
 
         // 5. About Modal Overlay
         if self.state.about_open {
@@ -2395,6 +2828,7 @@ impl RsmManagerApp {
             ScreenState::JournalRecovery(_) => "rsm_scroll_journal_recovery",
             ScreenState::LegacyConflict(_) => "rsm_scroll_legacy_conflict",
             ScreenState::BrokenPack(_) => "rsm_scroll_broken_pack",
+            ScreenState::OpeningPack(_) => "rsm_scroll_opening_pack",
             ScreenState::SelfCheckFailed { .. } => "rsm_scroll_self_check_failed",
         };
 
@@ -2668,6 +3102,7 @@ impl RsmManagerApp {
             ScreenState::JournalRecovery(rec) => self.render_journal_recovery(ui, &rec),
             ScreenState::LegacyConflict(lc) => self.render_legacy_conflict(ui, lc),
             ScreenState::BrokenPack(bp) => self.render_broken_pack(ui, &bp),
+            ScreenState::OpeningPack(op) => self.render_opening_pack(ui, &op),
             ScreenState::SelfCheckFailed { .. } => {}
         }
     }
@@ -4567,6 +5002,403 @@ impl RsmManagerApp {
             });
     }
 
+    /// Drop zone drawn over the main column while files hover the window.
+    fn render_drop_overlay(&self, ctx: &egui::Context, rect: Rect) {
+        let files = &self.state.drop_hover_files;
+        let n_packs = files
+            .iter()
+            .filter(|f| f.to_ascii_lowercase().ends_with(".rsmstage"))
+            .count();
+        let unknown_names = files.iter().all(|f| f.is_empty());
+        let ok = n_packs > 0 || unknown_names;
+        let t = ctx.input(|i| i.time) as f32;
+        let appear = ctx.animate_bool_with_time(egui::Id::new("rsm_drop_overlay"), true, 0.12);
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("rsm_drop_overlay_layer"),
+        ));
+        let alpha = (235.0 * appear) as u8;
+        painter.rect_filled(
+            rect,
+            0.0,
+            Color32::from_rgba_unmultiplied(0x10, 0x13, 0x19, alpha),
+        );
+        let zone = rect.shrink(18.0);
+        let accent = if ok { GOLD } else { AMBER_FG };
+        painter.rect_filled(zone, 10.0, if ok { GOLD_SUBTLE_BG } else { AMBER_BG });
+        draw_dashed_rect(&painter, zone, Stroke::new(2.0_f32, accent), 10.0, 6.0);
+        let c = zone.center();
+        let bob = (t * 3.2).sin() * 3.0;
+        draw_drop_arrow(&painter, Pos2::new(c.x, c.y - 58.0 + bob), 34.0, TEXT_PRIMARY, accent);
+        let head = if !ok {
+            "ONLY .RSMSTAGE STAGE PACKS CAN BE ADDED".to_string()
+        } else if n_packs > 1 {
+            format!("DROP TO OPEN {n_packs} STAGE PACKS")
+        } else {
+            "DROP TO OPEN THIS STAGE PACK".to_string()
+        };
+        painter.text(
+            Pos2::new(c.x, c.y),
+            egui::Align2::CENTER_CENTER,
+            head,
+            font_black(22.0),
+            TEXT_PRIMARY,
+        );
+        let sub = if ok {
+            let first = files
+                .iter()
+                .find(|f| f.to_ascii_lowercase().ends_with(".rsmstage"))
+                .cloned()
+                .unwrap_or_default();
+            if first.is_empty() {
+                "The card shows at once. The full safety check runs in the background.".to_string()
+            } else {
+                format!("{first}  \u{00b7}  card shows at once, safety check runs in the background")
+            }
+        } else {
+            "This file is not a stage pack. Stage packs end in .rsmstage.".to_string()
+        };
+        painter.text(
+            Pos2::new(c.x, c.y + 30.0),
+            egui::Align2::CENTER_CENTER,
+            sub,
+            font_regular(13.5),
+            TEXT_SECONDARY,
+        );
+    }
+
+    fn render_opening_pack(&mut self, ui: &mut Ui, op: &OpeningPackView) {
+        let ctx = ui.ctx().clone();
+        let t = ctx.input(|i| i.time) as f32;
+        let headline = match op.peek.as_ref().map(|p| p.version_change) {
+            None => "OPENING STAGE PACK",
+            Some(VersionChangeKind::NewInstall) => "INSTALL STAGE",
+            Some(VersionChangeKind::Upgrade) => "UPDATE STAGE",
+            Some(VersionChangeKind::ReinstallSame) => "REINSTALL STAGE",
+            Some(VersionChangeKind::Downgrade) => "DOWNGRADE STAGE",
+            Some(VersionChangeKind::Remove) => "OPENING STAGE PACK",
+        };
+        self.draw_section_header(ui, headline);
+        ui.add_space(14.0);
+
+        // Skeleton pulse: 1.4 s breathing between two dark greys (no spinner).
+        let pulse = 0.5 + 0.5 * (t * std::f32::consts::TAU / 1.4).sin();
+        let skel = SURFACE_ELEVATED.lerp_to_gamma(BORDER_SUBTLE, pulse * 0.6);
+
+        let card_tex = op.peek.as_ref().and_then(|p| p.card_image.clone()).map(|img| {
+            let key = format!("opening_{}_{}", op.file_name, op.file_size);
+            self.contact_sheet_textures
+                .entry(key.clone())
+                .or_insert_with(|| {
+                    ctx.load_texture(
+                        format!("rsm_card_{key}"),
+                        (*img).clone(),
+                        TextureOptions::LINEAR,
+                    )
+                })
+                .clone()
+        });
+
+        Frame::new()
+            .fill(SURFACE_CARD)
+            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(16))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_top(|ui| {
+                    // Card picture slot: fixed 16:9 box, so nothing moves when the picture lands.
+                    let pic_size = Vec2::new(208.0, 117.0);
+                    let (pic_rect, _) = ui.allocate_exact_size(pic_size, Sense::hover());
+                    match &card_tex {
+                        Some(tex) => {
+                            let fade = ctx.animate_bool_with_time(
+                                egui::Id::new(("rsm_card_fade", &op.file_name)),
+                                true,
+                                0.18,
+                            );
+                            let ts = tex.size_vec2();
+                            // cover-fit crop
+                            let (rw, rh) = (pic_size.x / ts.x, pic_size.y / ts.y);
+                            let uv = if rw > rh {
+                                let h = rh / rw;
+                                Rect::from_min_max(
+                                    Pos2::new(0.0, (1.0 - h) / 2.0),
+                                    Pos2::new(1.0, (1.0 + h) / 2.0),
+                                )
+                            } else {
+                                let w = rw / rh;
+                                Rect::from_min_max(
+                                    Pos2::new((1.0 - w) / 2.0, 0.0),
+                                    Pos2::new((1.0 + w) / 2.0, 1.0),
+                                )
+                            };
+                            ui.painter().rect_filled(pic_rect, 6.0, skel);
+                            ui.painter().image(
+                                tex.id(),
+                                pic_rect,
+                                uv,
+                                Color32::from_white_alpha((255.0 * fade) as u8),
+                            );
+                            ui.painter().rect_stroke(
+                                pic_rect,
+                                6.0,
+                                Stroke::new(1.0_f32, BORDER_STRONG),
+                                StrokeKind::Inside,
+                            );
+                        }
+                        None => {
+                            ui.painter().rect_filled(pic_rect, 6.0, skel);
+                            if op.peek.is_some() {
+                                ui.painter().text(
+                                    pic_rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    "NO CARD PICTURE",
+                                    font_mono(10.5),
+                                    TEXT_MUTED,
+                                );
+                            }
+                        }
+                    }
+                    ui.add_space(16.0);
+                    ui.vertical(|ui| {
+                        match &op.peek {
+                            Some(p) => {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} \u{2014} {}",
+                                            p.rally_name, p.stage_name
+                                        ))
+                                        .font(font_extrabold(16.5))
+                                        .color(TEXT_PRIMARY),
+                                    );
+                                    if let Some(surf) = &p.surface {
+                                        let (bg, fg, br) = surface_colors(Some(surf));
+                                        render_pill(ui, surf, bg, fg, br);
+                                    }
+                                    if let Some(km) = p.length_km {
+                                        render_pill(
+                                            ui,
+                                            &format!("{km:.1} KM"),
+                                            SURFACE_INSET,
+                                            TEXT_SECONDARY,
+                                            BORDER_SUBTLE,
+                                        );
+                                    }
+                                });
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(format!("Maker: {}", p.maker_name))
+                                        .font(font_regular(13.0))
+                                        .color(TEXT_SECONDARY),
+                                );
+                                ui.add_space(8.0);
+                                let new_short = p.incoming_version.clone();
+                                match (p.version_change, &p.installed_version) {
+                                    (VersionChangeKind::Upgrade, Some(old)) => {
+                                        render_pill(
+                                            ui,
+                                            &format!("UPDATE: INSTALLED {old} -> NEW {new_short}"),
+                                            GOLD_SUBTLE_BG,
+                                            GOLD,
+                                            GOLD_BORDER,
+                                        );
+                                    }
+                                    (VersionChangeKind::ReinstallSame, Some(old)) => {
+                                        render_pill(
+                                            ui,
+                                            &format!("ALREADY INSTALLED: SAME BUILD {old}"),
+                                            INFO_BG,
+                                            INFO_FG,
+                                            INFO_BORDER,
+                                        );
+                                    }
+                                    (VersionChangeKind::Downgrade, Some(old)) => {
+                                        render_pill(
+                                            ui,
+                                            &format!("OLDER THAN INSTALLED {old} -> {new_short}"),
+                                            AMBER_BG,
+                                            AMBER_FG,
+                                            AMBER_BORDER,
+                                        );
+                                    }
+                                    _ => {
+                                        render_pill(
+                                            ui,
+                                            &format!("NEW STAGE \u{00b7} {new_short}"),
+                                            SURFACE_INSET,
+                                            TEXT_PRIMARY,
+                                            BORDER_STRONG,
+                                        );
+                                    }
+                                }
+                            }
+                            None => {
+                                for (w, h) in [(300.0, 18.0), (170.0, 13.0), (240.0, 20.0)] {
+                                    let (r, _) =
+                                        ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+                                    ui.painter().rect_filled(r, 4.0, skel);
+                                    ui.add_space(8.0);
+                                }
+                            }
+                        }
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "{}  \u{00b7}  {}",
+                                op.file_name,
+                                format_gb(op.file_size)
+                            ))
+                            .font(font_mono(12.0))
+                            .color(TEXT_MUTED),
+                        );
+                    });
+                });
+            });
+
+        ui.add_space(14.0);
+
+        // Check panel: true progress, speed, time left, cancel.
+        let frac_target = if op.bytes_total > 0 {
+            (op.bytes_done as f32 / op.bytes_total as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let frac = ctx.animate_value_with_time(
+            egui::Id::new(("rsm_open_progress", &op.file_name)),
+            frac_target,
+            0.12,
+        );
+        let mut cancel_clicked = false;
+        Frame::new()
+            .fill(SURFACE_INSET)
+            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(16))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(match op.phase {
+                            OpeningPhase::Reading => "READING THE PACK",
+                            OpeningPhase::Checking => "SAFETY CHECK",
+                        })
+                        .font(font_extrabold(13.0))
+                        .color(TEXT_PRIMARY),
+                    );
+                    ui.add_space(8.0);
+                    render_pill(ui, "NOT CHECKED YET", AMBER_BG, AMBER_FG, AMBER_BORDER);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("{:.0} %", frac_target * 100.0))
+                                .font(font_mono_bold(14.0))
+                                .color(GOLD),
+                        );
+                    });
+                });
+                ui.add_space(10.0);
+                let (track_rect, bar_resp) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 8.0), Sense::hover());
+                bar_resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::ProgressIndicator,
+                        true,
+                        format!("Safety check {:.0} percent done", frac_target * 100.0),
+                    )
+                });
+                ui.painter().rect_filled(track_rect, 4.0, SURFACE_ELEVATED);
+                let fill_rect = Rect::from_min_size(
+                    track_rect.min,
+                    Vec2::new(track_rect.width() * frac, track_rect.height()),
+                );
+                ui.painter().rect_filled(fill_rect, 4.0, GOLD);
+                // A soft light runs along the filled part while work goes on.
+                if fill_rect.width() > 24.0 {
+                    let x = fill_rect.min.x + (t * 0.6).fract() * fill_rect.width();
+                    let glint = Rect::from_center_size(
+                        Pos2::new(x, fill_rect.center().y),
+                        Vec2::new(22.0, fill_rect.height()),
+                    )
+                    .intersect(fill_rect);
+                    ui.painter().rect_filled(
+                        glint,
+                        4.0,
+                        Color32::from_rgba_unmultiplied(255, 236, 190, 70),
+                    );
+                }
+                ui.add_space(10.0);
+                let readout = if op.bytes_per_sec > 1.0 && op.bytes_done < op.bytes_total {
+                    let left = (op.bytes_total - op.bytes_done) as f64 / op.bytes_per_sec;
+                    let left_txt = if left < 1.5 {
+                        "about 1 s left".to_string()
+                    } else if left < 90.0 {
+                        format!("about {:.0} s left", left)
+                    } else {
+                        format!("about {:.0} min left", (left / 60.0).ceil())
+                    };
+                    format!(
+                        "{} / {}  \u{00b7}  {:.0} MB/s  \u{00b7}  {}",
+                        format_gb(op.bytes_done),
+                        format_gb(op.bytes_total),
+                        op.bytes_per_sec / 1_000_000.0,
+                        left_txt
+                    )
+                } else if op.bytes_done >= op.bytes_total && op.bytes_total > 0 {
+                    format!("{} checked  \u{00b7}  finishing", format_gb(op.bytes_total))
+                } else {
+                    format!("0 / {}  \u{00b7}  starting", format_gb(op.bytes_total))
+                };
+                ui.label(
+                    RichText::new(readout)
+                        .font(font_mono_bold(13.0))
+                        .color(TEXT_PRIMARY),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "Every file is compared with its SHA-256 fingerprint and the game safety rules before you can install. Nothing is written to your game folder.",
+                    )
+                    .font(font_regular(13.0))
+                    .color(TEXT_SECONDARY),
+                );
+                if op.queue_remaining > 0 {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "{} more pack(s) waiting after this one.",
+                            op.queue_remaining
+                        ))
+                        .font(font_regular(12.5))
+                        .color(TEXT_MUTED),
+                    );
+                }
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    let resp = secondary_button(ui, "CANCEL", 36.0, true);
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button,
+                            true,
+                            "Cancel the check and go back to your stages",
+                        )
+                    });
+                    if resp.clicked() {
+                        cancel_clicked = true;
+                    }
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new("Esc")
+                            .font(font_mono(11.5))
+                            .color(TEXT_MUTED),
+                    );
+                });
+            });
+        if cancel_clicked {
+            self.cancel_opening(true);
+        }
+    }
+
     fn render_journal_recovery(&mut self, ui: &mut Ui, rec: &JournalRecoveryView) {
         self.render_status_banner(
             ui,
@@ -4633,7 +5465,20 @@ impl RsmManagerApp {
                         .font(font_black(20.0))
                         .color(TEXT_PRIMARY),
                 );
-                ui.add_space(6.0);
+                ui.add_space(8.0);
+                let (what, todo) = plain_words_for_pack_error(&bp.technical_reason);
+                ui.label(
+                    RichText::new(what)
+                        .font(font_extrabold(14.5))
+                        .color(TEXT_PRIMARY),
+                );
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(format!("What to do: {todo}"))
+                        .font(font_regular(13.5))
+                        .color(TEXT_SECONDARY),
+                );
+                ui.add_space(10.0);
                 ui.label(
                     RichText::new(format!("File: {}", bp.file_name))
                         .font(font_mono_bold(12.5))
@@ -4656,9 +5501,7 @@ impl RsmManagerApp {
 
                 ui.add_space(12.0);
                 ui.label(
-                    RichText::new(
-                        "No files were written to your game folder. Re-download the .rsmstage file from the maker.",
-                    )
+                    RichText::new("No files were written to your game folder.")
                     .font(font_regular(13.0))
                     .color(TEXT_SECONDARY),
                 );
