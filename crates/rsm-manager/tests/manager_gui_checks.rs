@@ -77,6 +77,13 @@ fn headless_render_all_17_states_and_decode_kofi_qr() {
         "20_draft_preview.png",
         "22_catalog_browser.png",
         "23_low_accuracy_terrain.png",
+        "24_opening_skeleton.png",
+        "25_opening_checking_new.png",
+        "26_opening_checking_update.png",
+        "27_opening_checking_older.png",
+        "28_drop_hover.png",
+        "29_drop_hover_not_a_pack.png",
+        "30_broken_pack_incomplete.png",
     ];
     for name in expected_files {
         let p = out_dir.join(name);

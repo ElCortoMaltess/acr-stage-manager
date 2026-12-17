@@ -129,7 +129,7 @@ enum OpenEvent {
 /// full check with throttled progress. Never touches the game folder.
 fn run_open_worker(
     pack_path: &Path,
-    cache: &VerifyCache,
+    cache: Option<&VerifyCache>,
     cancel: &AtomicBool,
     tx: &mpsc::Sender<OpenEvent>,
 ) {
@@ -151,7 +151,7 @@ fn run_open_worker(
         });
         return;
     }
-    if let Some(fp) = &fingerprint {
+    if let (Some(cache), Some(fp)) = (cache, &fingerprint) {
         if let Some(hit) = cache.lookup(fp) {
             let _ = tx.send(OpenEvent::Checked {
                 result: Ok(hit),
@@ -176,7 +176,7 @@ fn run_open_worker(
         }
         true
     });
-    if let (Ok(inspected), Some(fp)) = (&result, &fingerprint) {
+    if let (Some(cache), Ok(inspected), Some(fp)) = (cache, &result, &fingerprint) {
         let _ = cache.store(pack_path, fp, inspected);
     }
     let _ = tx.send(OpenEvent::Checked {
@@ -297,6 +297,8 @@ pub struct RsmManagerApp {
     open_cancel: Option<Arc<AtomicBool>>,
     open_path: Option<PathBuf>,
     open_started: Option<Instant>,
+    verify_cache: Option<VerifyCache>,
+    last_open_from_cache: bool,
 }
 
 fn is_rsmstage_file(path: &Path) -> bool {
@@ -432,6 +434,8 @@ impl RsmManagerApp {
             open_cancel: None,
             open_path: None,
             open_started: None,
+            verify_cache: Some(VerifyCache::new(&app_data_dir())),
+            last_open_from_cache: false,
         };
 
         if let Err(err) = fixed_block::verify_fixed_block() {
@@ -551,6 +555,8 @@ impl RsmManagerApp {
             open_cancel: None,
             open_path: None,
             open_started: None,
+            verify_cache: None,
+            last_open_from_cache: false,
         }
     }
 
@@ -982,9 +988,10 @@ impl RsmManagerApp {
         self.open_cancel = Some(cancel.clone());
         self.open_path = Some(pack_path.clone());
         self.open_started = Some(Instant::now());
-        let cache = VerifyCache::new(&app_data_dir());
+        self.last_open_from_cache = false;
+        let cache = self.verify_cache.clone();
         let headless = self.headless_mode;
-        let job = move || run_open_worker(&pack_path, &cache, &cancel, &tx);
+        let job = move || run_open_worker(&pack_path, cache.as_ref(), &cancel, &tx);
         if headless {
             // Headless tests: run inline so results are deterministic.
             job();
@@ -1166,7 +1173,7 @@ impl RsmManagerApp {
     /// Second half of opening a pack, on the UI thread, after the full check passed:
     /// build the Action Preview from the check result (no file re-read; ~2 ms).
     fn finish_pack_preview(&mut self, pack_path: PathBuf, inspected: InspectedPack, from_cache: bool) {
-        let _ = from_cache;
+        self.last_open_from_cache = from_cache;
         let Some(mgr) = self.stage_manager() else {
             return;
         };
@@ -2131,6 +2138,36 @@ impl RsmManagerApp {
         }
     }
 
+    fn handle_dropped_paths(&mut self, dropped: Vec<PathBuf>) {
+        if dropped.is_empty() {
+            return;
+        }
+        let (packs, others): (Vec<PathBuf>, Vec<PathBuf>) = dropped.into_iter().partition(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("rsmstage"))
+        });
+        if !others.is_empty() {
+            let names: Vec<String> = others
+                .iter()
+                .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+                .collect();
+            self.state.status_note = Some(format!(
+                "Only .rsmstage stage packs can be added. Skipped: {}",
+                names.join(", ")
+            ));
+        }
+        for p in packs {
+            self.pending_pack_queue.push_back(p);
+        }
+        if !matches!(
+            self.state.screen,
+            ScreenState::ActionPreview(_) | ScreenState::OpeningPack(_)
+        ) {
+            self.open_next_queued_pack();
+        }
+    }
+
     /// Core UI render entry point (shared identically between native `eframe` and headless PNG renderer).
     pub fn render_ui(&mut self, ctx: &egui::Context) {
         self.ensure_initialized(ctx);
@@ -2174,34 +2211,7 @@ impl RsmManagerApp {
                     .filter_map(|f| f.path.clone())
                     .collect()
             });
-            if !dropped.is_empty() {
-                let (packs, others): (Vec<PathBuf>, Vec<PathBuf>) = dropped
-                    .into_iter()
-                    .partition(|p| {
-                        p.extension()
-                            .and_then(|e| e.to_str())
-                            .is_some_and(|e| e.eq_ignore_ascii_case("rsmstage"))
-                    });
-                if !others.is_empty() {
-                    let names: Vec<String> = others
-                        .iter()
-                        .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
-                        .collect();
-                    self.state.status_note = Some(format!(
-                        "Only .rsmstage stage packs can be added. Skipped: {}",
-                        names.join(", ")
-                    ));
-                }
-                for p in packs {
-                    self.pending_pack_queue.push_back(p);
-                }
-                if !matches!(
-                    self.state.screen,
-                    ScreenState::ActionPreview(_) | ScreenState::OpeningPack(_)
-                ) {
-                    self.open_next_queued_pack();
-                }
-            }
+            self.handle_dropped_paths(dropped);
         }
 
         // Keyboard shortcuts (Ctrl+O, Escape, F5, Delete)
@@ -6512,8 +6522,331 @@ impl eframe::App for RsmManagerApp {
 
 #[cfg(test)]
 mod tests {
+    #[path = "../../../../rsm-core/tests/support/pack_builder.rs"]
+    mod pack_builder;
+
     use super::*;
     use tempfile::TempDir;
+
+    fn headless_app_with_game(tmp: &TempDir) -> RsmManagerApp {
+        let game_root = tmp.path().join("ACR");
+        let mods_dir = game_root.join("acr").join("Content").join("Paks").join("~mods");
+        std::fs::create_dir_all(&mods_dir).unwrap();
+        let state = AppViewState {
+            screen: ScreenState::StageList,
+            game_root: Some(game_root),
+            game_build_id: Some("26756580".to_string()),
+            mods_dir: Some(mods_dir),
+            drive_free_bytes: 50_000_000_000,
+            drive_label: "G:\\".to_string(),
+            ..Default::default()
+        };
+        RsmManagerApp::new_headless(state)
+    }
+
+    fn build_small_pack(work: &Path, stage_id: &str, track_name: &str) -> PathBuf {
+        pack_builder::build_test_rsmstage(
+            work,
+            "rsmtestrally",
+            stage_id,
+            "b4-20261217-1530",
+            "RsmTestRally",
+            "RSM Test Rally",
+            &format!("RsmTest{stage_id}"),
+            track_name,
+            None,
+            0,
+        )
+    }
+
+    fn run_frame(ctx: &egui::Context, app: &mut RsmManagerApp) {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 760.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.render_ui(ctx));
+    }
+
+    #[test]
+    fn open_pack_shows_peek_card_progress_and_reaches_action_preview() {
+        let tmp = TempDir::new().unwrap();
+        let pack = build_small_pack(tmp.path(), "peekui", "SS2 Espalion");
+        let file_size = std::fs::metadata(&pack).unwrap().len();
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts_and_style(&ctx);
+
+        // 1. Intermediate Peek + Progress state renders real card info on OpeningPack screen.
+        let mut app = headless_app_with_game(&tmp);
+        let peek = peek_rsmstage(&pack).unwrap();
+        let (tx, rx) = mpsc::channel();
+        app.state.screen = ScreenState::OpeningPack(OpeningPackView {
+            file_name: pack.file_name().unwrap().to_string_lossy().to_string(),
+            file_size,
+            phase: OpeningPhase::Reading,
+            peek: None,
+            bytes_done: 0,
+            bytes_total: file_size,
+            bytes_per_sec: 0.0,
+            queue_remaining: 0,
+        });
+        app.open_rx = Some(rx);
+        app.open_cancel = Some(Arc::new(AtomicBool::new(false)));
+        app.open_path = Some(pack.clone());
+        app.open_started = Some(Instant::now());
+
+        tx.send(OpenEvent::Peek(Box::new(peek), None)).unwrap();
+        tx.send(OpenEvent::Progress {
+            done: file_size / 2,
+            total: file_size,
+        })
+        .unwrap();
+        run_frame(&ctx, &mut app);
+
+        match &app.state.screen {
+            ScreenState::OpeningPack(v) => {
+                assert_eq!(v.phase, OpeningPhase::Checking);
+                assert_eq!(v.bytes_done, file_size / 2);
+                assert_eq!(v.bytes_total, file_size);
+                let summary = v.peek.as_ref().expect("peek card must be populated");
+                assert_eq!(summary.stage_name, "SS2 Espalion");
+                assert_eq!(summary.rally_name, "RSM Test Rally");
+                assert_eq!(summary.maker_name, "Rally Studio Maker");
+                assert_eq!(summary.length_km, Some(10.3));
+                assert_eq!(summary.version_change, VersionChangeKind::NewInstall);
+            }
+            other => panic!("expected OpeningPack with peek card, got {other:?}"),
+        }
+
+        // 2. Full inline headless open: immediately switches to OpeningPack, then resolves to ActionPreview.
+        let mut app = headless_app_with_game(&tmp);
+        assert!(app.verify_cache.is_none(), "headless default must not touch AppData cache");
+        app.open_pack_preview(pack.clone());
+        match &app.state.screen {
+            ScreenState::OpeningPack(v) => {
+                assert_eq!(v.phase, OpeningPhase::Reading);
+                assert_eq!(v.file_size, file_size);
+                assert!(v.peek.is_none());
+            }
+            other => panic!("open_pack_preview must immediately enter OpeningPack, got {other:?}"),
+        }
+
+        run_frame(&ctx, &mut app);
+        match &app.state.screen {
+            ScreenState::ActionPreview(preview) => {
+                assert_eq!(preview.stage_name, "SS2 Espalion");
+                assert_eq!(preview.rally_name, "RSM Test Rally");
+                assert_eq!(preview.target_stage_id, "peekui");
+                assert!(!preview.files.is_empty());
+                assert!(!app.last_open_from_cache);
+            }
+            other => panic!("expected ActionPreview after poll, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cancel_opening_stops_worker_clears_queue_and_returns_to_stage_list() {
+        let tmp = TempDir::new().unwrap();
+        let pack = build_small_pack(tmp.path(), "cancelui", "Cancel Stage");
+        let queued = tmp.path().join("second.rsmstage");
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts_and_style(&ctx);
+
+        // 1. User clicks Cancel / Esc during opening: sets cancel flag, clears queue, returns to StageList.
+        let mut app = headless_app_with_game(&tmp);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let (_tx, rx) = mpsc::channel::<OpenEvent>();
+        app.open_rx = Some(rx);
+        app.open_cancel = Some(cancel_flag.clone());
+        app.open_path = Some(pack.clone());
+        app.open_started = Some(Instant::now());
+        app.pending_pack_queue.push_back(queued);
+        app.state.screen = ScreenState::OpeningPack(OpeningPackView {
+            file_name: "cancel.rsmstage".to_string(),
+            file_size: 1024,
+            phase: OpeningPhase::Checking,
+            peek: None,
+            bytes_done: 256,
+            bytes_total: 1024,
+            bytes_per_sec: 0.0,
+            queue_remaining: 1,
+        });
+
+        app.cancel_opening(true);
+        assert!(cancel_flag.load(AtomicOrdering::Relaxed));
+        assert!(app.open_rx.is_none());
+        assert!(app.pending_pack_queue.is_empty());
+        assert!(matches!(app.state.screen, ScreenState::StageList));
+        assert!(app
+            .state
+            .status_note
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Check stopped"));
+
+        // 2. Worker cancelled mid-run emits Cancelled -> returns calmly to StageList (NOT BrokenPack).
+        let mut app = headless_app_with_game(&tmp);
+        let (tx, rx) = mpsc::channel();
+        let pre_cancelled = AtomicBool::new(true);
+        run_open_worker(&pack, None, &pre_cancelled, &tx);
+        app.open_rx = Some(rx);
+        app.open_cancel = Some(Arc::new(AtomicBool::new(true)));
+        app.open_path = Some(pack.clone());
+        app.state.screen = ScreenState::OpeningPack(OpeningPackView {
+            file_name: "cancel.rsmstage".to_string(),
+            file_size: 1024,
+            phase: OpeningPhase::Reading,
+            peek: None,
+            bytes_done: 0,
+            bytes_total: 1024,
+            bytes_per_sec: 0.0,
+            queue_remaining: 0,
+        });
+        run_frame(&ctx, &mut app);
+        assert!(matches!(app.state.screen, ScreenState::StageList));
+
+        // 3. Leaving OpeningPack screen while worker is active silently cancels it.
+        let mut app = headless_app_with_game(&tmp);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let (_tx, rx) = mpsc::channel::<OpenEvent>();
+        app.open_rx = Some(rx);
+        app.open_cancel = Some(cancel_flag.clone());
+        app.state.screen = ScreenState::StageList;
+        run_frame(&ctx, &mut app);
+        assert!(cancel_flag.load(AtomicOrdering::Relaxed));
+        assert!(app.open_rx.is_none());
+    }
+
+    #[test]
+    fn drop_filters_non_rsmstage_files_and_queues_valid_packs() {
+        let tmp = TempDir::new().unwrap();
+        let txt = tmp.path().join("readme.txt");
+        let zip = tmp.path().join("archive.zip");
+        std::fs::write(&txt, b"hello").unwrap();
+        std::fs::write(&zip, b"not a stage").unwrap();
+        let pack = build_small_pack(tmp.path(), "dropui", "Dropped Stage");
+
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts_and_style(&ctx);
+
+        // 1. Only non-.rsmstage files dropped: rejected with calm status note, stays on StageList.
+        let mut app = headless_app_with_game(&tmp);
+        app.handle_dropped_paths(vec![txt.clone(), zip.clone()]);
+        assert!(matches!(app.state.screen, ScreenState::StageList));
+        assert!(app.pending_pack_queue.is_empty());
+        let note = app.state.status_note.as_deref().unwrap_or_default();
+        assert!(note.contains("Only .rsmstage"), "unexpected note: {note}");
+        assert!(note.contains("readme.txt") && note.contains("archive.zip"));
+
+        // 2. Mixed drop (non-pack + valid .rsmstage): reports skipped file and opens the valid pack.
+        let mut app = headless_app_with_game(&tmp);
+        app.handle_dropped_paths(vec![txt, pack]);
+        assert!(matches!(app.state.screen, ScreenState::OpeningPack(_)));
+        let note = app.state.status_note.as_deref().unwrap_or_default();
+        assert!(note.contains("readme.txt"), "skipped file must be reported: {note}");
+        run_frame(&ctx, &mut app);
+        match &app.state.screen {
+            ScreenState::ActionPreview(preview) => {
+                assert_eq!(preview.stage_name, "Dropped Stage");
+            }
+            other => panic!("expected ActionPreview for valid dropped pack, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn broken_and_damaged_packs_enter_error_state_with_plain_words() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts_and_style(&ctx);
+
+        // 1. Corrupt non-zip .rsmstage -> PeekFailed -> BrokenPack.
+        let garbage = tmp.path().join("not_a_zip.rsmstage");
+        std::fs::write(&garbage, b"this is definitely not a zip archive").unwrap();
+        let mut app = headless_app_with_game(&tmp);
+        app.open_pack_preview(garbage);
+        run_frame(&ctx, &mut app);
+        match &app.state.screen {
+            ScreenState::BrokenPack(bp) => {
+                assert_eq!(bp.file_name, "not_a_zip.rsmstage");
+                assert!(!bp.is_signature_tampered);
+                let (what, fix) = plain_words_for_pack_error(&bp.technical_reason);
+                assert!(!what.is_empty() && !fix.is_empty());
+            }
+            other => panic!("expected BrokenPack for corrupt file, got {other:?}"),
+        }
+        // Render BrokenPack screen itself to verify zero UI panics.
+        run_frame(&ctx, &mut app);
+
+        // 2. Valid zip whose .ucas payload was damaged after packing -> peek succeeds, check fails -> BrokenPack.
+        let pack = build_small_pack(tmp.path(), "corruptui", "Damaged Stage");
+        let mut bytes = std::fs::read(&pack).unwrap();
+        let marker = b"STAGE_zz_rsm_rsmtestrally_corruptui_P";
+        let at = bytes
+            .windows(marker.len())
+            .position(|w| w == marker)
+            .expect("payload marker in pack");
+        bytes[at] ^= 0xFF;
+        let damaged = tmp.path().join("damaged_payload.rsmstage");
+        std::fs::write(&damaged, &bytes).unwrap();
+
+        let mut app = headless_app_with_game(&tmp);
+        app.open_pack_preview(damaged);
+        run_frame(&ctx, &mut app);
+        match &app.state.screen {
+            ScreenState::BrokenPack(bp) => {
+                assert_eq!(bp.file_name, "damaged_payload.rsmstage");
+                assert!(!bp.is_signature_tampered);
+                let (what, _fix) = plain_words_for_pack_error(&bp.technical_reason);
+                assert!(
+                    what.to_ascii_lowercase().contains("damaged"),
+                    "expected plain damaged wording, got '{what}' for reason '{}'",
+                    bp.technical_reason
+                );
+            }
+            other => panic!("expected BrokenPack for damaged payload, got {other:?}"),
+        }
+        run_frame(&ctx, &mut app);
+    }
+
+    #[test]
+    fn verify_cache_hits_on_second_open_and_headless_default_is_none() {
+        let tmp = TempDir::new().unwrap();
+        let pack = build_small_pack(tmp.path(), "cacheui", "Cached Stage");
+        let cache_dir = tmp.path().join("verify_cache");
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts_and_style(&ctx);
+
+        // 1. Headless default has verify_cache = None: never writes cache, never hits cache.
+        let mut app = headless_app_with_game(&tmp);
+        assert!(app.verify_cache.is_none());
+        app.open_pack_preview(pack.clone());
+        run_frame(&ctx, &mut app);
+        assert!(matches!(app.state.screen, ScreenState::ActionPreview(_)));
+        assert!(!app.last_open_from_cache);
+        app.state.screen = ScreenState::StageList;
+        app.open_pack_preview(pack.clone());
+        run_frame(&ctx, &mut app);
+        assert!(matches!(app.state.screen, ScreenState::ActionPreview(_)));
+        assert!(!app.last_open_from_cache);
+
+        // 2. With an explicit VerifyCache: first open stores, second open hits the cache.
+        let mut app = headless_app_with_game(&tmp);
+        app.verify_cache = Some(VerifyCache::new(&cache_dir));
+
+        app.open_pack_preview(pack.clone());
+        run_frame(&ctx, &mut app);
+        assert!(matches!(app.state.screen, ScreenState::ActionPreview(_)));
+        assert!(!app.last_open_from_cache, "first open must run full check");
+        assert!(
+            cache_dir.join(rsm_core::verify_cache::VERIFY_CACHE_FILENAME).exists(),
+            "first open must persist verify_cache.json"
+        );
+
+        app.state.screen = ScreenState::StageList;
+        app.open_pack_preview(pack);
+        run_frame(&ctx, &mut app);
+        assert!(matches!(app.state.screen, ScreenState::ActionPreview(_)));
+        assert!(app.last_open_from_cache, "second open of unchanged file must hit cache");
+    }
 
     #[test]
     fn discover_startup_packs_collects_cli_and_beside_exe_sorted_and_deduplicated() {
