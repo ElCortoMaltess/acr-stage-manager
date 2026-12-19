@@ -65,6 +65,8 @@ fn make_valid_card(rally_id: &str, stage_id: &str, track_row: &str) -> MenuCard 
                 package_path: format!("{ui_root}/T_Bg"),
                 asset_name: "T_Bg".to_string(),
             }),
+            country_row: None,
+            custom_country: None,
         },
         track: TrackCard {
             row_name: track_row.to_string(),

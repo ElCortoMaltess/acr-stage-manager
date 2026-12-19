@@ -2,6 +2,15 @@
 
 All notable changes to **RSM Stage Manager** are documented in this file.
 
+## [0.1.4] - 2026-12-19
+
+### World Country Flags, Custom Regional Flags & Legacy `rsmtest` Isolation
+- **11-table Zen IoStore registry engine (`rsm-registry`):** Expanded stock DataTable merging from 9 to 11 tables by adding `DT_Countries` (`SCHEMA_DT_COUNTRIES`) and `DT_CountryFlags` (`SCHEMA_SOFT_OBJ_ROW`), with verified bit-exact stock round-trip including wide UTF-16LE `FName` `T_CôteIvoire`.
+- **All 197 built-in ACR world flags (`location.country_row`):** Optional case-insensitive lookup against live stock `DT_Countries` (normalizing all 15 stock casing anomalies automatically) writes `DT_TracksLocations[4]` (`Country`) independently of weather and surface presets.
+- **Custom / regional flags (`location.custom_country`):** Supports cooked `100x75` BGRA8 (or DXT) regional flags under `/Game/RSM/<rally>/<stage>/UI/` or `/Game/RSM/<rally>/UI/`, registering matching rows into `DT_CountryFlags` and `DT_Countries` (`available_to_player` defaults to `false` / `PropValue::Zero`, matching stock `Wales`).
+- **Legacy `rsmtest` isolation & multi-stage country fallback:** Prevented pre-0.1.4 `rally_id = "rsmtest"` packs (`location_id: None`) from coalescing with country-scoped `RsmTest<CC>` locations; multi-stage rallies prefer the group winner's country and fall back to the newest stage in the group declaring a country.
+- **Sandbox hardening & static-CRT binaries:** Hard-rejects stock `/Game/Data/UITextures/...` custom flag paths, mutual-exclusivity violations, sandbox-escaping flag paths, missing or out-of-bounds (`[1 KiB, 256 KiB]`) flag `.uasset`s, and non-`Texture2D` Zen chunks; adds `DT_Countries` & `DT_CountryFlags` to foreign menu-table detection and ships `+crt-static` binaries with dynamic PE `VERSIONINFO` derived from `CARGO_PKG_VERSION`.
+
 ## [0.1.3] - 2026-12-17
 
 ### Performance & UX — Fast Pack Open and Drag-and-Drop

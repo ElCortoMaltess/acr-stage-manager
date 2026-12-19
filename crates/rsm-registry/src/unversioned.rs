@@ -1,4 +1,4 @@
-//! Pure-Rust UE 5.6 unversioned `UDataTable` binary parser and serializer for ACR's 9 menu DataTables.
+//! Pure-Rust UE 5.6 unversioned `UDataTable` binary parser and serializer for ACR's 11 menu DataTables.
 
 use md5::{Digest as Md5Digest, Md5};
 
@@ -25,7 +25,7 @@ pub enum PropType {
     OptionalUnsetOnly,
 }
 
-// Static schemas for ACR's 9 menu DataTables:
+// Static schemas for ACR's 11 menu DataTables:
 pub static SCHEMA_DB_REF: &[PropType] = &[PropType::Name, PropType::Name]; // Table, Row
 pub static TYPE_DB_REF: PropType = PropType::Struct(SCHEMA_DB_REF);
 pub static TYPE_F32: PropType = PropType::F32;
@@ -35,6 +35,12 @@ pub static SCHEMA_SOFT_OBJ_ROW: &[PropType] = &[PropType::SoftObjectPath];
 pub static SCHEMA_DT_LOADING_SCREEN: &[PropType] = &[
     PropType::Name,           // 0: MapName
     PropType::SoftObjectPath, // 1: LoadingScreenTexture
+];
+
+pub static SCHEMA_DT_COUNTRIES: &[PropType] = &[
+    PropType::Text,                  // 0: Name
+    PropType::Struct(SCHEMA_DB_REF), // 1: Icon -> CountryFlags::<row>
+    PropType::Bool,                  // 2: bAvailableToPlayer
 ];
 
 static SCHEMA_WEATHER_PRESET_OPTION: &[PropType] = &[
@@ -842,5 +848,53 @@ fn write_prop_value(out: &mut Vec<u8>, val: &PropValue) {
                 write_prop_value(out, inner);
             }
         },
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn proof_dt_countries_zero_mask_all_8_states() {
+        let z0: bool = kani::any();
+        let z1: bool = kani::any();
+        let z2: bool = kani::any();
+        let b_val: bool = kani::any();
+
+        let f0 = if z0 {
+            PropValue::Zero
+        } else {
+            PropValue::Text(FTextValue::None {
+                flags: 0,
+                culture_invariant: None,
+            })
+        };
+        let f1 = if z1 {
+            PropValue::Zero
+        } else {
+            PropValue::Struct(UnversionedStruct::db_ref(1, 2))
+        };
+        let f2 = if z2 {
+            PropValue::Zero
+        } else {
+            PropValue::Bool(b_val)
+        };
+
+        let dt = DataTableExport {
+            prefix: [0u8; 10],
+            rows: vec![(
+                MappedName::simple(0),
+                UnversionedStruct {
+                    fields: vec![(0, f0), (1, f1), (2, f2)],
+                },
+            )],
+        };
+        let bytes = dt.serialize();
+        let parsed = DataTableExport::parse(&bytes, SCHEMA_DT_COUNTRIES).unwrap();
+        assert_eq!(parsed.rows.len(), 1);
+        assert_eq!(parsed.rows[0].1.fields, dt.rows[0].1.fields);
+        assert_eq!(parsed.serialize(), bytes);
     }
 }

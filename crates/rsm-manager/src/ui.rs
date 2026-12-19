@@ -1536,7 +1536,7 @@ impl RsmManagerApp {
                 let step_labels = [
                     "1. Validating & sandboxing .utoc\u{2026}".to_string(),
                     "2. Copying verified stage pack to ~mods\u{2026}".to_string(),
-                    "3. Rebuilding 9-table registry\u{2026}".to_string(),
+                    "3. Rebuilding 11-table registry\u{2026}".to_string(),
                 ];
                 self.state.screen = ScreenState::WorkingProgress(ProgressView {
                     title: title.clone(),
@@ -1555,7 +1555,7 @@ impl RsmManagerApp {
                         step_index: 1,
                         step_labels: step_labels.clone(),
                         fraction: 0.55,
-                        detail_mono: "Extracting verified stage pack & rebuilding 9 DataTables\u{2026}"
+                        detail_mono: "Extracting verified stage pack & rebuilding 11 DataTables\u{2026}"
                             .to_string(),
                         can_cancel: false,
                     }));
@@ -1583,7 +1583,7 @@ impl RsmManagerApp {
                                     "INSTALLED & REGISTERED \u{2014} Safe to launch Assetto Corsa Rally!"
                                         .to_string(),
                                 detail: format!(
-                                    "{}: {} ({}) \u{2022} 9 DataTables merged into {}.{daily_note}",
+                                    "{}: {} ({}) \u{2022} 11 DataTables merged into {}.{daily_note}",
                                     report.manifest.rally_name,
                                     report.manifest.stage_name,
                                     ver_str,
@@ -1641,7 +1641,7 @@ impl RsmManagerApp {
                 let title = format!("REMOVING {}", stage_name.to_ascii_uppercase());
                 let step_labels = [
                     "1. Checking installed stage records\u{2026}".to_string(),
-                    "2. Rebuilding 9-table registry for remaining stages\u{2026}".to_string(),
+                    "2. Rebuilding 11-table registry for remaining stages\u{2026}".to_string(),
                     "3. Removing stage pack files from ~mods\u{2026}".to_string(),
                 ];
                 self.state.screen = ScreenState::WorkingProgress(ProgressView {
@@ -1705,10 +1705,10 @@ impl RsmManagerApp {
         let step_labels = [
             "1. Reading installed RSM stage cards\u{2026}".to_string(),
             "2. Merging selected foreign stage DataTables\u{2026}".to_string(),
-            "3. Writing & verifying 9-table Zen registry\u{2026}".to_string(),
+            "3. Writing & verifying 11-table Zen registry\u{2026}".to_string(),
         ];
         self.state.screen = ScreenState::WorkingProgress(ProgressView {
-            title: "REBUILDING 9-TABLE REGISTRY".to_string(),
+            title: "REBUILDING 11-TABLE REGISTRY".to_string(),
             step_index: 1,
             step_labels: step_labels.clone(),
             fraction: 0.45,
@@ -1776,7 +1776,7 @@ impl RsmManagerApp {
         let step_labels = [
             "1. Downloading verified .rsmstage pack\u{2026}".to_string(),
             "2. Verifying SHA-256 & Ed25519 trust\u{2026}".to_string(),
-            "3. Installing & rebuilding 9-table registry\u{2026}".to_string(),
+            "3. Installing & rebuilding 11-table registry\u{2026}".to_string(),
         ];
         self.state.screen = ScreenState::WorkingProgress(ProgressView {
             title: title.clone(),
@@ -1837,7 +1837,7 @@ impl RsmManagerApp {
                 step_index: 2,
                 step_labels: step_labels.clone(),
                 fraction: 0.80,
-                detail_mono: "Writing verified stage & rebuilding 9 DataTables\u{2026}".to_string(),
+                detail_mono: "Writing verified stage & rebuilding 11 DataTables\u{2026}".to_string(),
                 can_cancel: false,
             }));
 
@@ -1859,7 +1859,7 @@ impl RsmManagerApp {
                             "INSTALLED & REGISTERED \u{2014} Safe to launch Assetto Corsa Rally!"
                                 .to_string(),
                         detail: format!(
-                            "{}: {} ({}){} \u{2022} 9 DataTables merged into {}.{daily_note}",
+                            "{}: {} ({}){} \u{2022} 11 DataTables merged into {}.{daily_note}",
                             report.manifest.rally_name,
                             report.manifest.stage_name,
                             report.manifest.build_number,
@@ -4825,11 +4825,11 @@ impl RsmManagerApp {
                 ui.add_space(8.0);
                 let footer_note = if preview.queue_remaining > 0 {
                     format!(
-                        "Rebuilds zz_rsm_registry_P (9 DataTables) for all installed RSM stages. (+{} more pack(s) queued next)",
+                        "Rebuilds zz_rsm_registry_P (11 DataTables) for all installed RSM stages. (+{} more pack(s) queued next)",
                         preview.queue_remaining
                     )
                 } else {
-                    "Rebuilds zz_rsm_registry_P (9 DataTables) for all installed RSM stages."
+                    "Rebuilds zz_rsm_registry_P (11 DataTables) for all installed RSM stages."
                         .to_string()
                 };
                 ui.label(
@@ -6284,7 +6284,7 @@ impl RsmManagerApp {
                         ui.add_space(4.0);
                         ui.label(
                             RichText::new(format!(
-                                "Version {}  \u{2022}  Pack format v1  \u{2022}  9-Table Zen IoStore Engine",
+                                "Version {}  \u{2022}  Pack format v1  \u{2022}  11-Table Zen IoStore Engine",
                                 env!("CARGO_PKG_VERSION")
                             ))
                             .font(font_mono(11.5))

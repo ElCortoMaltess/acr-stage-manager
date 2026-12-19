@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rsm_registry::cityhash::ue_name_hash;
 use rsm_registry::iostore::{make_package_chunk_id, IoStoreReader};
@@ -13,6 +13,13 @@ use tempfile::TempDir;
 
 const REAL_PAKCHUNK1: &str =
     r"G:\SteamLibrary\steamapps\common\Assetto Corsa Rally\acr\Content\Paks\pakchunk1-Windows.utoc";
+
+fn stock_utoc_path() -> Option<PathBuf> {
+    let p = std::env::var("RSM_TEST_STOCK_UTOC")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(REAL_PAKCHUNK1));
+    p.exists().then_some(p)
+}
 
 fn sample_stage(
     stage_id: &str,
@@ -78,6 +85,8 @@ fn sample_stage(
                 } else {
                     None
                 },
+                country_row: None,
+                custom_country: None,
             },
             track: TrackCard {
                 row_name: track_row.to_string(),
@@ -155,13 +164,12 @@ fn sample_stage(
 }
 
 #[test]
-fn stock_nine_tables_decompress_parse_and_roundtrip_losslessly() {
-    let stock_utoc = Path::new(REAL_PAKCHUNK1);
-    if !stock_utoc.exists() {
+fn stock_eleven_tables_decompress_parse_and_roundtrip_losslessly() {
+    let Some(stock_utoc) = stock_utoc_path() else {
         return;
-    }
-    assert_eq!(STOCK_TABLES.len(), 9);
-    let reader = IoStoreReader::open(stock_utoc).expect("open stock pakchunk1-Windows.utoc");
+    };
+    assert_eq!(STOCK_TABLES.len(), 11);
+    let reader = IoStoreReader::open(&stock_utoc).expect("open stock pakchunk1-Windows.utoc");
 
     for spec in STOCK_TABLES {
         let cid = make_package_chunk_id(spec.chunk_id_be);
@@ -201,10 +209,10 @@ fn stock_nine_tables_decompress_parse_and_roundtrip_losslessly() {
 
 #[test]
 fn merge_1_2_and_3_stages_across_2_rallies_is_order_independent() {
-    let stock_utoc = Path::new(REAL_PAKCHUNK1);
-    if !stock_utoc.exists() {
+    let Some(stock_utoc_buf) = stock_utoc_path() else {
         return;
-    }
+    };
+    let stock_utoc = stock_utoc_buf.as_path();
 
     let s1 = sample_stage(
         "es5bozouls",
@@ -299,10 +307,10 @@ fn detects_unsupported_corrupt_utoc_cleanly() {
 
 #[test]
 fn multi_stage_tarmac_and_gravel_generates_weekend_calendars_race_events_and_loading_screens() {
-    let stock_utoc = Path::new(REAL_PAKCHUNK1);
-    if !stock_utoc.exists() {
+    let Some(stock_utoc_buf) = stock_utoc_path() else {
         return;
-    }
+    };
+    let stock_utoc = stock_utoc_buf.as_path();
 
     // 2 tarmac stages under RivesDOlt + 1 gravel stage under TerreDesCausses using first-class surface preset
     let s_tarmac_1 = sample_stage(
@@ -346,11 +354,11 @@ fn multi_stage_tarmac_and_gravel_generates_weekend_calendars_race_events_and_loa
         &out_dir,
         "zz_rsm_registry_P",
     )
-    .expect("9-table tarmac + gravel rebuild must succeed");
+    .expect("11-table tarmac + gravel rebuild must succeed");
 
     let reg_reader = IoStoreReader::open(&utoc).expect("open generated zz_rsm_registry_P.utoc");
 
-    // Verify all 9 DataTables exist and parse cleanly
+    // Verify all 11 DataTables exist and parse cleanly
     for spec in STOCK_TABLES {
         assert!(
             reg_reader.has_chunk(&make_package_chunk_id(spec.chunk_id_be)),
@@ -626,10 +634,10 @@ fn generated_pak_stub_and_container_header_match_ue5_mount_requirements() {
     }
 
     // 2. Verify generated ContainerHeader.PackageIds are strictly sorted ascending (required for UE5 BinarySearch)
-    let stock_utoc = Path::new(REAL_PAKCHUNK1);
-    if !stock_utoc.exists() {
+    let Some(stock_utoc_buf) = stock_utoc_path() else {
         return;
-    }
+    };
+    let stock_utoc = stock_utoc_buf.as_path();
 
     let s1 = sample_stage(
         "es5bozouls",
@@ -663,7 +671,7 @@ fn generated_pak_stub_and_container_header_match_ue5_mount_requirements() {
     let sig = u32::from_le_bytes(ch[0..4].try_into().unwrap());
     assert_eq!(sig, CONTAINER_HEADER_SIGNATURE);
     let pkg_cnt = u32::from_le_bytes(ch[16..20].try_into().unwrap()) as usize;
-    assert_eq!(pkg_cnt, 9);
+    assert_eq!(pkg_cnt, 11);
 
     let mut pids = Vec::with_capacity(pkg_cnt);
     for i in 0..pkg_cnt {
@@ -678,9 +686,9 @@ fn generated_pak_stub_and_container_header_match_ue5_mount_requirements() {
         "ContainerHeader.PackageIds must be strictly sorted ascending u64 for UE5 BinarySearch"
     );
 
-    // Also verify read_package_imports parses all 9 sorted StoreEntries cleanly
+    // Also verify read_package_imports parses all 11 sorted StoreEntries cleanly
     let imports = reader.read_package_imports().unwrap();
-    assert_eq!(imports.len(), 9);
+    assert_eq!(imports.len(), 11);
 }
 
 #[test]
@@ -698,10 +706,10 @@ fn ue5_container_id_and_iohash_match_stock_and_retoc_verbatim() {
     );
 
     // Also verify generated zz_rsm_registry_P.utoc writes exact 0x67f32366f1193565 ContainerId
-    let stock_utoc = Path::new(REAL_PAKCHUNK1);
-    if !stock_utoc.exists() {
+    let Some(stock_utoc_buf) = stock_utoc_path() else {
         return;
-    }
+    };
+    let stock_utoc = stock_utoc_buf.as_path();
     let s1 = sample_stage(
         "es5bozouls",
         18,
@@ -720,10 +728,10 @@ fn ue5_container_id_and_iohash_match_stock_and_retoc_verbatim() {
 
 #[test]
 fn multistage_rally_2_and_3_stage_grouping_stage_order_and_uninstall_lifecycle() {
-    let stock_utoc = Path::new(REAL_PAKCHUNK1);
-    if !stock_utoc.exists() {
+    let Some(stock_utoc_buf) = stock_utoc_path() else {
         return;
-    }
+    };
+    let stock_utoc = stock_utoc_buf.as_path();
 
     // Build 3 stages of ONE rally ("causses") with deliberately non-alphabetical track names
     // so ONLY `stage_order` (1, 2, 3) orders them SS1 -> SS2 -> SS3, plus varying row_name casing
@@ -1014,7 +1022,7 @@ fn multistage_rally_2_and_3_stage_grouping_stage_order_and_uninstall_lifecycle()
     }
 
     // 4. Full uninstall of TerreDesCausses (leaving only RallyeAveyron):
-    //    TerreDesCausses MUST be completely gone from all 9 DataTables while RallyeAveyron stays intact!
+    //    TerreDesCausses MUST be completely gone from all 11 DataTables while RallyeAveyron stays intact!
     let dir_0 = tmp.path().join("r0");
     let (u0, _, _) = rebuild_registry_from_utoc(
         stock_utoc,

@@ -88,6 +88,8 @@ pub fn build_test_rsmstage(
                 package_path: format!("{ui_root}/T_{rally_row}Bg"),
                 asset_name: format!("T_{rally_row}Bg"),
             }),
+            country_row: None,
+            custom_country: None,
         },
         track: TrackCard {
             row_name: track_row.to_string(),

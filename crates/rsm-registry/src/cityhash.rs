@@ -241,7 +241,8 @@ pub fn ue_package_chunk_id_be(relative_path: &str) -> u64 {
     u64::from_be_bytes(pkg_id_le.to_le_bytes())
 }
 
-/// Compute Unreal Engine 5 NameMap hash (CityHash64 of lowercased ASCII or UTF-16LE).
+/// Compute Unreal Engine 5 NameMap hash (CityHash64 of ASCII-lowercased ANSI or UTF-16LE,
+/// matching UE5.1+ `LowerAscii` FName hashing).
 pub fn ue_name_hash(name: &str) -> u64 {
     if name.is_ascii() {
         let lower: Vec<u8> = name.bytes().map(|b| b.to_ascii_lowercase()).collect();
@@ -249,11 +250,10 @@ pub fn ue_name_hash(name: &str) -> u64 {
     } else {
         let mut bytes = Vec::with_capacity(name.len() * 2);
         for ch in name.chars() {
-            for lc in ch.to_lowercase() {
-                let mut buf = [0u16; 2];
-                for u in lc.encode_utf16(&mut buf) {
-                    bytes.extend_from_slice(&u.to_le_bytes());
-                }
+            let lc = ch.to_ascii_lowercase();
+            let mut buf = [0u16; 2];
+            for u in lc.encode_utf16(&mut buf) {
+                bytes.extend_from_slice(&u.to_le_bytes());
             }
         }
         cityhash64(&bytes)

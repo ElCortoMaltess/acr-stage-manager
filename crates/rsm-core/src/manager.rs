@@ -771,7 +771,7 @@ impl StageManager {
         }
     }
 
-    /// Rebuild RSM's 9-table merged registry from all installed RSM stages plus any selected
+    /// Rebuild RSM's 11-table merged registry from all installed RSM stages plus any selected
     /// active foreign stage `.utoc` registries in `~mods`.
     pub fn rebuild_merged_registry(
         &self,

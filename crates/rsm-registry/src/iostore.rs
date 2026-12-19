@@ -907,6 +907,28 @@ pub fn scan_ucas_zen_packages_and_header<R: Read + Seek>(
     allowed_pkg_ids: &BTreeSet<u64>,
     forbidden_names_lower: &[&str],
 ) -> Result<UcasScanStats> {
+    let empty_req: BTreeMap<usize, &str> = BTreeMap::new();
+    scan_ucas_zen_packages_with_required_names(
+        utoc,
+        ucas,
+        ucas_base_offset,
+        allowed_pkg_ids,
+        forbidden_names_lower,
+        &empty_req,
+    )
+}
+
+/// Extended variant of [`scan_ucas_zen_packages_and_header`] that additionally asserts every chunk
+/// index present in `required_names_lower` is a valid UE5 Zen package whose NameMap contains the
+/// required lowercase FName (e.g. `"texture2d"` for custom country flag assets).
+pub fn scan_ucas_zen_packages_with_required_names<R: Read + Seek>(
+    utoc: &UtocSandboxInfo,
+    ucas: &mut R,
+    ucas_base_offset: u64,
+    allowed_pkg_ids: &BTreeSet<u64>,
+    forbidden_names_lower: &[&str],
+    required_names_lower: &BTreeMap<usize, &str>,
+) -> Result<UcasScanStats> {
     const MAX_HEADER_SCAN_BYTES: usize = 4 * 1024 * 1024; // 4 MiB cap per package header
     const MAX_CONTAINER_HEADER_BYTES: usize = 16 * 1024 * 1024;
     let mut extractor = oozextract::Extractor::new();
@@ -1022,6 +1044,11 @@ pub fn scan_ucas_zen_packages_and_header<R: Read + Seek>(
                     "dangerous execution sink '{hit}' detected in chunk #{idx}"
                 )));
             }
+            if let Some(&req_name) = required_names_lower.get(&idx) {
+                return Err(RegistryError::UnsupportedGameVersion(format!(
+                    "chunk #{idx} is not a valid UE5 Zen package (missing NameMap / required '{req_name}')"
+                )));
+            }
             if data.len() > 4096 {
                 return Err(RegistryError::UnsupportedGameVersion(format!(
                     "unparseable non-Zen ExportBundleData chunk #{idx} ({} bytes) rejected by sandbox",
@@ -1055,6 +1082,8 @@ pub fn scan_ucas_zen_packages_and_header<R: Read + Seek>(
         }
 
         let mut pos = headers_end;
+        let required_for_chunk = required_names_lower.get(&idx).copied();
+        let mut found_required = required_for_chunk.is_none();
         stats.zen_packages_scanned += 1;
         for i in 0..count {
             let h = u16::from_le_bytes(
@@ -1103,12 +1132,25 @@ pub fn scan_ucas_zen_packages_and_header<R: Read + Seek>(
             };
             stats.names_scanned += 1;
 
+            if let Some(req) = required_for_chunk {
+                if name_lower == req {
+                    found_required = true;
+                }
+            }
+
             for &kw in forbidden_names_lower {
                 if name_lower.contains(kw) {
                     return Err(RegistryError::UnsupportedGameVersion(format!(
                         "forbidden dangerous symbol '{kw}' found in Zen package chunk #{idx} NameMap entry '{name_lower}'"
                     )));
                 }
+            }
+        }
+        if let Some(req) = required_for_chunk {
+            if !found_required {
+                return Err(RegistryError::UnsupportedGameVersion(format!(
+                    "Zen package chunk #{idx} missing required NameMap entry '{req}'"
+                )));
             }
         }
     }

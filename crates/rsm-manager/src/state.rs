@@ -836,7 +836,7 @@ pub fn all_screenshot_fixtures() -> Vec<(&'static str, AppViewState)> {
         s.success_banner = Some(SuccessBanner {
             headline: "INSTALLED & REGISTERED \u{2014} Safe to launch Assetto Corsa Rally!"
                 .to_string(),
-            detail: "Terre des Causses: Shakedown Villeneuve (v1.0 \u{00b7} b25-20261203-0550) \u{2022} 9 DataTables merged into zz_rsm_registry_3_P."
+            detail: "Terre des Causses: Shakedown Villeneuve (v1.0 \u{00b7} b25-20261203-0550) \u{2022} 11 DataTables merged into zz_rsm_registry_3_P."
                 .to_string(),
         });
         let mut es5 = sample_stage_es5();

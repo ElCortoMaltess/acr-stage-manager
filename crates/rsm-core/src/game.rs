@@ -20,6 +20,8 @@ const MENU_TABLE_MARKERS: &[&[u8]] = &[
     b"DT_TracksTextures",
     b"DT_RallyWeekendCalendarPreset",
     b"DT_LoadingScreen",
+    b"DT_Countries",
+    b"DT_CountryFlags",
 ];
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]

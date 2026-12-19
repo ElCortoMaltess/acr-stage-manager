@@ -92,6 +92,8 @@ fn build_test_rsmstage(
                 package_path: format!("{ui_root}/T_{rally_row}Bg"),
                 asset_name: format!("T_{rally_row}Bg"),
             }),
+            country_row: None,
+            custom_country: None,
         },
         track: TrackCard {
             row_name: track_row.to_string(),
@@ -731,6 +733,8 @@ fn clean_room_recipe_pack_guides_missing_tools_and_installs_cleanly() {
                     package_path: format!("{ui_root}/T_Bg"),
                     asset_name: "T_Bg".to_string(),
                 }),
+                country_row: None,
+                custom_country: None,
             },
             track: TrackCard {
                 row_name: track_row.clone(),

@@ -65,12 +65,27 @@ fn main() {
     let ico_escaped = ico_path.to_string_lossy().replace('\\', "\\\\");
     let manifest_escaped = manifest_file.to_string_lossy().replace('\\', "\\\\");
 
-    let manifest_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.4".to_string());
+    let ver_parts: Vec<u16> = pkg_ver
+        .split(['.', '-'])
+        .take(3)
+        .map(|s| s.parse::<u16>().unwrap_or(0))
+        .collect();
+    let (v_maj, v_min, v_pat) = (
+        ver_parts.first().copied().unwrap_or(0),
+        ver_parts.get(1).copied().unwrap_or(1),
+        ver_parts.get(2).copied().unwrap_or(4),
+    );
+    let ver_dot4 = format!("{v_maj}.{v_min}.{v_pat}.0");
+    let ver_comma4 = format!("{v_maj},{v_min},{v_pat},0");
+
+    let manifest_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <assemblyIdentity
     type="win32"
     name="RallyStudioMaker.RSMStageManager"
-    version="0.1.3.0"
+    version="{ver_dot4}"
     processorArchitecture="amd64"/>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
@@ -81,19 +96,20 @@ fn main() {
   </trustInfo>
   <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
     <application>
-      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+      <supportedOS Id="{{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}}"/>
     </application>
   </compatibility>
 </assembly>
-"#;
+"#
+    );
     fs::write(&manifest_file, manifest_xml).expect("write rsm_manager.manifest");
 
     let rc_content = format!(
         r#"1 ICON "{ico_escaped}"
 1 24 "{manifest_escaped}"
 1 VERSIONINFO
-FILEVERSION 0,1,3,0
-PRODUCTVERSION 0,1,3,0
+FILEVERSION {ver_comma4}
+PRODUCTVERSION {ver_comma4}
 BEGIN
     BLOCK "StringFileInfo"
     BEGIN
@@ -101,12 +117,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Rally Studio Maker"
             VALUE "FileDescription", "RSM Stage Manager"
-            VALUE "FileVersion", "0.1.3"
+            VALUE "FileVersion", "{pkg_ver}"
             VALUE "InternalName", "rsm-manager"
             VALUE "LegalCopyright", "MIT License - Rally Studio Maker"
             VALUE "OriginalFilename", "rsm-manager.exe"
             VALUE "ProductName", "RSM Stage Manager"
-            VALUE "ProductVersion", "0.1.3"
+            VALUE "ProductVersion", "{pkg_ver}"
             VALUE "Comments", "Portable mod manager for Assetto Corsa Rally (.rsmstage)"
         END
     END

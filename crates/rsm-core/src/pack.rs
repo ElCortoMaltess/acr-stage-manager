@@ -992,7 +992,30 @@ fn sha256_pipelined<R: Read + ?Sized>(
     })
 }
 
-const STOCK_UI_PATH_PREFIXES: &[&str] = &["/game/data/ui/", "/game/ui/stock/"];
+const STOCK_UI_PATH_PREFIXES: &[&str] = &[
+    "/game/data/ui/",
+    "/game/data/uitextures/",
+    "/game/ui/stock/",
+];
+
+/// Expected dimensions of a cooked BGRA8 custom flag texture (`100x75`, 4:3, 4 B/px = 30,000 raw pixel bytes).
+pub const FLAG_BGRA8_WIDTH: u32 = 100;
+pub const FLAG_BGRA8_HEIGHT: u32 = 75;
+pub const FLAG_BGRA8_BPP: u32 = 4;
+/// Minimum allowed uncompressed `.uasset` chunk size for a cooked custom flag texture (1 KiB).
+pub const MIN_FLAG_TEXTURE_CHUNK_BYTES: u64 = 1_024;
+/// Maximum allowed uncompressed `.uasset` chunk size for a cooked custom flag texture (256 KiB).
+pub const MAX_FLAG_TEXTURE_CHUNK_BYTES: u64 = 256 * 1024;
+
+/// Validate that a cooked custom flag `.uasset` uncompressed chunk size falls within `[1 KiB, 256 KiB]`.
+pub fn validate_flag_chunk_size(size_bytes: u64) -> Result<()> {
+    if !(MIN_FLAG_TEXTURE_CHUNK_BYTES..=MAX_FLAG_TEXTURE_CHUNK_BYTES).contains(&size_bytes) {
+        return Err(RsmError::SandboxViolation(format!(
+            "custom flag texture chunk size {size_bytes} B is outside allowed range [{MIN_FLAG_TEXTURE_CHUNK_BYTES}, {MAX_FLAG_TEXTURE_CHUNK_BYTES}] B (expected ~{FLAG_BGRA8_WIDTH}x{FLAG_BGRA8_HEIGHT}x{FLAG_BGRA8_BPP} BGRA8 or compressed DXT flag)"
+        )));
+    }
+    Ok(())
+}
 
 const STOCK_UI_ASSET_PREFIXES: &[&str] = &[
     "t_rallywales",
@@ -1062,6 +1085,36 @@ pub fn validate_menu_card_art(raw_json: &[u8], dev_smoke: bool) -> Result<()> {
                 ls.package_path
             )));
         }
+    }
+
+    match (
+        card.location.country_row.as_deref(),
+        card.location.custom_country.as_ref(),
+    ) {
+        (Some(_), Some(_)) => {
+            return Err(RsmError::InvalidManifest(
+                "menu_card.json location.country_row and location.custom_country are mutually exclusive"
+                    .to_string(),
+            ));
+        }
+        (Some(cr), None) => {
+            if cr.trim().is_empty() {
+                return Err(RsmError::InvalidManifest(
+                    "menu_card.json location.country_row cannot be empty".to_string(),
+                ));
+            }
+        }
+        (None, Some(cc)) => {
+            rsm_registry::menu_card::validate_custom_country_fields(cc)
+                .map_err(|e| RsmError::InvalidManifest(format!("menu_card.json {e}")))?;
+            if is_stock_ui_package_path(&cc.flag.package_path) {
+                return Err(RsmError::InvalidManifest(format!(
+                    "menu_card.json location.custom_country.flag references forbidden stock UI texture '{}'",
+                    cc.flag.package_path
+                )));
+            }
+        }
+        (None, None) => {}
     }
 
     if card.tracks_textures.is_empty() {
@@ -1186,7 +1239,12 @@ pub fn allowed_utoc_game_prefixes(
                 .location
                 .background
                 .as_ref()
-                .is_some_and(|t| t.package_path.to_ascii_lowercase().starts_with(&rally_ui));
+                .is_some_and(|t| t.package_path.to_ascii_lowercase().starts_with(&rally_ui))
+            || card
+                .location
+                .custom_country
+                .as_ref()
+                .is_some_and(|cc| cc.flag.package_path.to_ascii_lowercase().starts_with(&rally_ui));
         if uses_rally_ui {
             let ui_prefix = format!("rsm/{rally_lower}/ui/");
             if !allowed.contains(&ui_prefix) {
@@ -1228,6 +1286,25 @@ pub fn validate_menu_card_level_prefix(
             "menu_card.json level.package_path '{pkg}' escapes allowed stage root {allowed:?}"
         )));
     }
+    if let Some(cc) = card.location.custom_country.as_ref() {
+        let flag_pkg = cc.flag.package_path.trim();
+        if flag_pkg.contains("..") || flag_pkg.contains('\\') || flag_pkg.contains(':') {
+            return Err(RsmError::SandboxViolation(format!(
+                "menu_card.json location.custom_country.flag.package_path '{flag_pkg}' contains unsafe path characters"
+            )));
+        }
+        let flag_lower = flag_pkg.to_ascii_lowercase();
+        let Some(flag_game_rel) = flag_lower.strip_prefix("/game/") else {
+            return Err(RsmError::SandboxViolation(format!(
+                "menu_card.json location.custom_country.flag.package_path '{flag_pkg}' must start with /Game/"
+            )));
+        };
+        if !allowed.iter().any(|p| flag_game_rel.starts_with(p)) {
+            return Err(RsmError::SandboxViolation(format!(
+                "menu_card.json location.custom_country.flag.package_path '{flag_pkg}' escapes allowed stage root {allowed:?}"
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -1247,7 +1324,7 @@ pub fn validate_utoc_sandbox(
     menu_card: Option<&rsm_registry::MenuCard>,
     dev_smoke: bool,
 ) -> Result<usize> {
-    let (count, _, _) = validate_utoc_sandbox_detailed(
+    let (count, _, _, _) = validate_utoc_sandbox_detailed(
         utoc_name,
         utoc_bytes,
         rally_id,
@@ -1258,6 +1335,7 @@ pub fn validate_utoc_sandbox(
     Ok(count)
 }
 
+#[allow(clippy::type_complexity)]
 fn validate_utoc_sandbox_detailed(
     utoc_name: &str,
     utoc_bytes: &[u8],
@@ -1265,12 +1343,17 @@ fn validate_utoc_sandbox_detailed(
     stage_id: &str,
     menu_card: Option<&rsm_registry::MenuCard>,
     dev_smoke: bool,
-) -> Result<(usize, Option<rsm_registry::UtocSandboxInfo>, BTreeSet<u64>)> {
+) -> Result<(
+    usize,
+    Option<rsm_registry::UtocSandboxInfo>,
+    BTreeSet<u64>,
+    BTreeMap<usize, &'static str>,
+)> {
     let info = match rsm_registry::parse_utoc_sandbox_info_from_bytes(utoc_bytes) {
         Ok(parsed) => parsed,
         Err(e) => {
             if dev_smoke {
-                return Ok((0, None, BTreeSet::new()));
+                return Ok((0, None, BTreeSet::new(), BTreeMap::new()));
             }
             return Err(RsmError::SandboxViolation(format!(
                 "{utoc_name}: failed to parse UE5 IoStore .utoc ({e})"
@@ -1298,6 +1381,7 @@ fn validate_utoc_sandbox_detailed(
 
     let allowed = allowed_utoc_game_prefixes(rally_id, stage_id, menu_card);
     let mut indexed_chunks: BTreeMap<usize, u64> = BTreeMap::new();
+    let mut indexed_game_rel_to_chunk: BTreeMap<String, usize> = BTreeMap::new();
     let mut allowed_pkg_ids: BTreeSet<u64> = BTreeSet::new();
 
     for (raw_rel, user_data) in &info.dir_files {
@@ -1358,6 +1442,7 @@ fn validate_utoc_sandbox_detailed(
             )));
         }
         indexed_chunks.insert(chunk_idx, pkg_id);
+        indexed_game_rel_to_chunk.insert(game_rel.to_string(), chunk_idx);
     }
 
     // Cross-check EVERY TocChunkId against FIoDirectoryIndexResource (blocks hidden unindexed chunks & hash spoofing!)
@@ -1385,8 +1470,43 @@ fn validate_utoc_sandbox_detailed(
         }
     }
 
+    // Verify custom_country cooked flag .uasset presence, chunk type, and size bounds `[1 KiB, 256 KiB]`
+    // and record the chunk index for lightweight Zen NameMap `"texture2d"` verification during `.ucas` scan.
+    let mut required_zen_names: BTreeMap<usize, &'static str> = BTreeMap::new();
+    if !dev_smoke {
+        if let Some(cc) = menu_card.and_then(|c| c.location.custom_country.as_ref()) {
+            let flag_lower = cc.flag.package_path.trim().to_ascii_lowercase();
+            let Some(flag_rel_no_ext) = flag_lower.strip_prefix("/game/") else {
+                return Err(RsmError::SandboxViolation(format!(
+                    "{utoc_name}: custom_country.flag.package_path '{}' must start with /Game/",
+                    cc.flag.package_path
+                )));
+            };
+            let expected_uasset = format!("{flag_rel_no_ext}.uasset");
+            let Some(&flag_chunk_idx) = indexed_game_rel_to_chunk.get(&expected_uasset) else {
+                return Err(RsmError::SandboxViolation(format!(
+                    "{utoc_name}: custom_country.flag.package_path '{}' missing expected cooked asset '/Game/{expected_uasset}' in .utoc",
+                    cc.flag.package_path
+                )));
+            };
+            let chunk_type = info.chunk_ids[flag_chunk_idx][11];
+            if chunk_type != rsm_registry::iostore::CHUNK_TYPE_EXPORT_BUNDLE_DATA {
+                return Err(RsmError::SandboxViolation(format!(
+                    "{utoc_name}: custom_country.flag asset '/Game/{expected_uasset}' has unexpected chunk type {chunk_type} (expected ExportBundleData)"
+                )));
+            }
+            let flag_size = info
+                .offset_lengths
+                .get(flag_chunk_idx)
+                .map(|&(_, len)| len)
+                .unwrap_or(0);
+            validate_flag_chunk_size(flag_size)?;
+            required_zen_names.insert(flag_chunk_idx, "texture2d");
+        }
+    }
+
     let count = info.dir_files.len();
-    Ok((count, Some(info), allowed_pkg_ids))
+    Ok((count, Some(info), allowed_pkg_ids, required_zen_names))
 }
 
 /// Pack a `.rsmstage` ZIP64 STORE archive from a `PackSpec` on the default `release` channel.
@@ -1690,7 +1810,7 @@ pub fn pack_stage_with_options(
     // Run Layer 1 Deep .utoc + .ucas Sandbox check on every .utoc before emitting the archive
     for (rel_path, disk_path) in &utoc_disk_files {
         let utoc_bytes = std::fs::read(disk_path)?;
-        let (_, info_opt, allowed_pkg_ids) = validate_utoc_sandbox_detailed(
+        let (_, info_opt, allowed_pkg_ids, required_zen_names) = validate_utoc_sandbox_detailed(
             rel_path,
             &utoc_bytes,
             &spec.rally_id,
@@ -1707,12 +1827,13 @@ pub fn pack_stage_with_options(
             );
             if let Some(ucas_path) = ucas_disk_files.get(&expected_ucas_lower) {
                 let mut ucas_file = File::open(ucas_path)?;
-                rsm_registry::scan_ucas_zen_packages_and_header(
+                rsm_registry::scan_ucas_zen_packages_with_required_names(
                     &info,
                     &mut ucas_file,
                     0,
                     &allowed_pkg_ids,
                     FORBIDDEN_ZEN_NAMES_LOWER,
+                    &required_zen_names,
                 )
                 .map_err(|e| RsmError::SandboxViolation(format!("{rel_path} (.ucas scan): {e}")))?;
             }
@@ -2358,7 +2479,7 @@ pub fn validate_rsmstage_with_progress(
     let mut utoc_files_checked = 0usize;
     let mut raw_archive_file = File::open(archive_path)?;
     for (utoc_name, utoc_bytes) in &utoc_payloads {
-        let (checked, info_opt, allowed_pkg_ids) = validate_utoc_sandbox_detailed(
+        let (checked, info_opt, allowed_pkg_ids, required_zen_names) = validate_utoc_sandbox_detailed(
             utoc_name,
             utoc_bytes,
             &manifest.rally_id,
@@ -2374,12 +2495,13 @@ pub fn validate_rsmstage_with_progress(
                 utoc_name.to_ascii_lowercase().trim_end_matches(".utoc")
             );
             if let Some(&ucas_data_start) = ucas_offsets.get(&expected_ucas_lower) {
-                rsm_registry::scan_ucas_zen_packages_and_header(
+                rsm_registry::scan_ucas_zen_packages_with_required_names(
                     &info,
                     &mut raw_archive_file,
                     ucas_data_start,
                     &allowed_pkg_ids,
                     FORBIDDEN_ZEN_NAMES_LOWER,
+                    &required_zen_names,
                 )
                 .map_err(|e| {
                     RsmError::SandboxViolation(format!("{utoc_name} (.ucas scan): {e}"))
@@ -3682,5 +3804,20 @@ mod tests {
         assert_eq!(gc_manifest.terrain_accuracy.as_ref(), Some(&loaded_gc));
         let gc_card_in_zip = read_menu_card_from_rsmstage(&gc_out).unwrap().unwrap();
         assert_eq!(gc_card_in_zip.terrain_accuracy.as_ref(), Some(&loaded_gc));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn proof_flag_bounds_no_overflow() {
+        let sz: u64 = kani::any();
+        let ok = validate_flag_chunk_size(sz).is_ok();
+        assert_eq!(
+            ok,
+            sz >= MIN_FLAG_TEXTURE_CHUNK_BYTES && sz <= MAX_FLAG_TEXTURE_CHUNK_BYTES
+        );
     }
 }

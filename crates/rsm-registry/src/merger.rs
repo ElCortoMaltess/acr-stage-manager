@@ -1,4 +1,4 @@
-//! 9-table UE 5.6 Zen `UDataTable` merger for `zz_rsm_registry_P.{utoc,ucas,pak}` (pure DataTables, zero UI textures).
+//! 11-table UE 5.6 Zen `UDataTable` merger for `zz_rsm_registry_P.{utoc,ucas,pak}` (pure DataTables, zero UI textures).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -9,12 +9,16 @@ use crate::iostore::{
     chunk_prefix_to_package_id, make_package_chunk_id, write_uncompressed_registry_container,
     IoStoreReader, PackageToPack,
 };
-use crate::menu_card::{MenuCard, StageMenuInput, SurfacePreset, TextureEntry, VariantCard};
+use crate::menu_card::{
+    validate_custom_country_fields, CustomCountryCard, MenuCard, StageMenuInput, SurfacePreset,
+    TextureEntry, VariantCard,
+};
 use crate::unversioned::{
     DataTableExport, FTextValue, MappedName, PropType, PropValue, UnversionedStruct,
-    SCHEMA_DT_LOADING_SCREEN, SCHEMA_DT_RALLY_WEEKEND_CALENDAR_PRESET, SCHEMA_DT_TRACKS,
-    SCHEMA_DT_TRACKS_LOCATIONS, SCHEMA_DT_TRACKS_VARIANTS, SCHEMA_SOFT_OBJ_ROW,
-};use crate::zen_pkg::ZenDataTablePackage;
+    SCHEMA_DT_COUNTRIES, SCHEMA_DT_LOADING_SCREEN, SCHEMA_DT_RALLY_WEEKEND_CALENDAR_PRESET,
+    SCHEMA_DT_TRACKS, SCHEMA_DT_TRACKS_LOCATIONS, SCHEMA_DT_TRACKS_VARIANTS, SCHEMA_SOFT_OBJ_ROW,
+};
+use crate::zen_pkg::ZenDataTablePackage;
 use crate::{RegistryError, Result};
 
 /// Summary of safe foreign DataTable row merging into `zz_rsm_registry_*`.
@@ -89,6 +93,18 @@ pub const STOCK_TABLES: &[StockTableSpec] = &[
         chunk_id_be: 0x3b8a_6335_5b00_2a6b,
         relative_path: "acr/Content/Data/UI/Datatable/DT_LoadingScreen.uasset",
         schema: SCHEMA_DT_LOADING_SCREEN,
+    },
+    StockTableSpec {
+        name: "DT_Countries",
+        chunk_id_be: 0xa972_9d8e_3e6a_eb0b,
+        relative_path: "acr/Content/Data/Database/Main/Common/DT_Countries.uasset",
+        schema: SCHEMA_DT_COUNTRIES,
+    },
+    StockTableSpec {
+        name: "DT_CountryFlags",
+        chunk_id_be: 0x78f8_585d_8874_250c,
+        relative_path: "acr/Content/Data/Database/Main/Common/DT_CountryFlags.uasset",
+        schema: SCHEMA_SOFT_OBJ_ROW,
     },
 ];
 
@@ -657,151 +673,126 @@ pub(crate) fn apply_variant_surface_and_weather(
     Ok(())
 }
 
-/// Locate the stock `.utoc` inside `paks_dir` (e.g. `pakchunk1-Windows.utoc`) that holds all 9 stock menu DataTables.
-pub fn find_stock_utoc_with_menu_tables(paks_dir: &Path) -> Result<PathBuf> {
-    let preferred = paks_dir.join("pakchunk1-Windows.utoc");
-    if preferred.exists() {
-        if let Ok(reader) = IoStoreReader::open(&preferred) {
-            if STOCK_TABLES
-                .iter()
-                .all(|t| reader.has_chunk(&make_package_chunk_id(t.chunk_id_be)))
-            {
-                return Ok(preferred);
-            }
-        }
-    }
+/// Stock `DT_Countries` & `DT_CountryFlags` lookup table built live from the game's `pakchunk1`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CountryCatalog {
+    /// lowercase stock `DT_Countries` row name -> canonical stock spelling (e.g. `"finland"` -> `"FinlAnd"`)
+    pub(crate) stock_countries: BTreeMap<String, String>,
+    /// lowercase stock `DT_CountryFlags` row names
+    pub(crate) stock_flags: BTreeSet<String>,
+}
 
-    if let Ok(rd) = std::fs::read_dir(paks_dir) {
-        let mut candidates: Vec<PathBuf> = rd
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.extension()
-                    .and_then(|e| e.to_str())
-                    .map(|e| e.eq_ignore_ascii_case("utoc"))
-                    .unwrap_or(false)
-            })
-            .collect();
-        candidates.sort();
-        for cand in candidates {
-            if let Ok(reader) = IoStoreReader::open(&cand) {
-                if STOCK_TABLES
-                    .iter()
-                    .all(|t| reader.has_chunk(&make_package_chunk_id(t.chunk_id_be)))
-                {
-                    return Ok(cand);
+const FORBIDDEN_CUSTOM_FLAG_PREFIXES: &[&str] = &[
+    "/game/data/uitextures/",
+    "/game/data/ui/",
+    "/game/ui/stock/",
+];
+
+impl CountryCatalog {
+    fn from_tables(dt_countries: &LoadedTable, dt_country_flags: &LoadedTable) -> Self {
+        let mut stock_countries = BTreeMap::new();
+        for (mn, _) in &dt_countries.table.rows {
+            if mn.number == 0 {
+                if let Ok(name) = dt_countries.pkg.get_name(mn.index) {
+                    stock_countries
+                        .entry(name.to_ascii_lowercase())
+                        .or_insert_with(|| name.to_string());
                 }
             }
         }
-    }
-
-    Err(RegistryError::UnsupportedGameVersion(format!(
-        "could not find stock pakchunk containing all 9 menu DataTables in {}",
-        paks_dir.display()
-    )))
-}
-
-/// Read the 9 stock DataTables from `stock_utoc`, merge all installed stage `menu_card`s deterministically,
-/// and write an uncompressed `zz_rsm_registry_P.{utoc,ucas,pak}` (pure DataTables only, zero UI textures)
-/// into `out_dir`.
-pub fn rebuild_registry_from_utoc(
-    stock_utoc: &Path,
-    stages: &[StageMenuInput],
-    out_dir: &Path,
-    base_name: &str,
-) -> Result<(PathBuf, PathBuf, PathBuf)> {
-    let (paths, _) =
-        rebuild_registry_from_utoc_with_foreign(stock_utoc, stages, &[], out_dir, base_name)?;
-    Ok(paths)
-}
-
-/// Read the 9 stock DataTables from `stock_utoc`, merge all installed RSM stage `menu_card`s AND
-/// any opted-in foreign `.utoc` DataTable rows safely (skipping unparseable foreign tables with
-/// clear warnings rather than failing the build), and write `<base_name>.{utoc,ucas,pak}`.
-pub fn rebuild_registry_from_utoc_with_foreign(
-    stock_utoc: &Path,
-    stages: &[StageMenuInput],
-    foreign_utocs: &[PathBuf],
-    out_dir: &Path,
-    base_name: &str,
-) -> Result<((PathBuf, PathBuf, PathBuf), ForeignMergeReport)> {
-    let reader = IoStoreReader::open(stock_utoc)?;
-    let all_imports = reader.read_package_imports()?;
-
-    let load_one = |idx: usize| -> Result<LoadedTable> {
-        let spec = &STOCK_TABLES[idx];
-        let cid = make_package_chunk_id(spec.chunk_id_be);
-        let raw = reader.read_chunk(&cid)?;
-        let pkg = ZenDataTablePackage::parse(&raw)?;
-        let table = DataTableExport::parse(&pkg.export_data, spec.schema)?;
-        let pid = chunk_prefix_to_package_id(spec.chunk_id_be);
-        let imported_packages = all_imports.get(&pid).cloned().unwrap_or_default();
-        Ok(LoadedTable {
-            spec,
-            pkg,
-            table,
-            imported_packages,
-        })
-    };
-
-    let mut dt_levels = load_one(0)?;
-    let mut dt_tracks = load_one(1)?;
-    let mut dt_variants = load_one(2)?;
-    let mut dt_locations = load_one(3)?;
-    let mut dt_textures = load_one(4)?;
-    let mut dt_logos = load_one(5)?;
-    let mut dt_backgrounds = load_one(6)?;
-    let mut dt_calendar = load_one(7)?;
-    let mut dt_loading = load_one(8)?;
-
-    // Snapshot stock row sets before merging RSM rows so foreign diffs only pick up added rows.
-    let stock_rows: Vec<BTreeSet<String>> = if foreign_utocs.is_empty() {
-        Vec::new()
-    } else {
-        vec![
-            dt_levels.row_names_lower(),
-            dt_tracks.row_names_lower(),
-            dt_variants.row_names_lower(),
-            dt_locations.row_names_lower(),
-            dt_textures.row_names_lower(),
-            dt_logos.row_names_lower(),
-            dt_backgrounds.row_names_lower(),
-            dt_calendar.row_names_lower(),
-            dt_loading.row_names_lower(),
-        ]
-    };
-
-    // Pre-validate basic per-stage invariants and group stages sharing one rally / location
-    // into deterministic equivalence classes (case-insensitive `location.row_name`, shared
-    // `location_id`, or shared `rally_id` without conflicting `location_id`s).
-    for st in stages {
-        let card = &st.card;
-        if card.format_version != 1 {
-            return Err(RegistryError::InvalidMenuCard(format!(
-                "unsupported menu_card format_version {}",
-                card.format_version
-            )));
-        }
-        if card.location.effective_row_name().is_empty() {
-            return Err(RegistryError::InvalidMenuCard(format!(
-                "stage '{}' has empty location.row_name / location_id",
-                st.stage_id
-            )));
-        }
-        if card.level.row_name != card.track.row_name {
-            return Err(RegistryError::InvalidMenuCard(format!(
-                "DT_Tracks row_name '{}' must equal DT_Levels row_name '{}'",
-                card.track.row_name, card.level.row_name
-            )));
-        }
-        if card.variants.is_empty() {
-            return Err(RegistryError::InvalidMenuCard(format!(
-                "stage '{}' has zero variants",
-                st.stage_id
-            )));
+        let stock_flags = dt_country_flags.row_names_lower();
+        Self {
+            stock_countries,
+            stock_flags,
         }
     }
 
+    pub(crate) fn resolve_stock<'a>(&'a self, stage_id: &str, name: &str) -> Result<&'a str> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(RegistryError::InvalidMenuCard(format!(
+                "stage '{stage_id}': location.country_row cannot be empty"
+            )));
+        }
+        self.stock_countries
+            .get(&trimmed.to_ascii_lowercase())
+            .map(String::as_str)
+            .ok_or_else(|| {
+                RegistryError::InvalidMenuCard(format!(
+                    "stage '{stage_id}': location.country_row '{name}' is not a stock DT_Countries row ({} known countries)",
+                    self.stock_countries.len()
+                ))
+            })
+    }
+
+    pub(crate) fn validate_custom(&self, stage_id: &str, cc: &CustomCountryCard) -> Result<()> {
+        validate_custom_country_fields(cc)
+            .map_err(|msg| RegistryError::InvalidMenuCard(format!("stage '{stage_id}': {msg}")))?;
+
+        let lower_row = cc.row_name.trim().to_ascii_lowercase();
+        if self.stock_countries.contains_key(&lower_row) {
+            return Err(RegistryError::InvalidMenuCard(format!(
+                "stage '{stage_id}': location.custom_country.row_name '{}' collides with stock DT_Countries row (use location.country_row instead)",
+                cc.row_name
+            )));
+        }
+        if self.stock_flags.contains(&lower_row) {
+            return Err(RegistryError::InvalidMenuCard(format!(
+                "stage '{stage_id}': location.custom_country.row_name '{}' collides with stock DT_CountryFlags row",
+                cc.row_name
+            )));
+        }
+        let pkg_lower = cc.flag.package_path.trim().to_ascii_lowercase();
+        if FORBIDDEN_CUSTOM_FLAG_PREFIXES
+            .iter()
+            .any(|p| pkg_lower.starts_with(p))
+        {
+            return Err(RegistryError::InvalidMenuCard(format!(
+                "stage '{stage_id}': location.custom_country.flag.package_path '{}' references forbidden stock UI texture",
+                cc.flag.package_path
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Deterministic rally/location group produced by [`group_stages_into_rallies`].
+pub(crate) struct ResolvedRallyGroup<'a> {
+    pub(crate) canonical_loc_row: String,
+    pub(crate) winner: &'a StageMenuInput,
+    pub(crate) stages: Vec<&'a StageMenuInput>,
+}
+
+/// Pure pairwise stage-grouping predicate (case-folded keys).
+/// Legacy `rally_id == "rsmtest"` stages NEVER coalesce through `same_rally_compatible_loc`,
+/// isolating pre-0.1.4 `location_id: None` TEST packs from country-scoped `RsmTest<CC>` packs.
+pub(crate) fn should_merge_stage_keys(
+    row_a: &str,
+    row_b: &str,
+    loc_id_a: Option<&str>,
+    loc_id_b: Option<&str>,
+    rally_a: Option<&str>,
+    rally_b: Option<&str>,
+) -> bool {
+    let same_row = row_a == row_b;
+    let same_loc_id = loc_id_a.is_some() && loc_id_a == loc_id_b;
+    let is_rsmtest = rally_a == Some("rsmtest");
+    let same_rally_compatible_loc = !is_rsmtest
+        && rally_a.is_some()
+        && rally_a == rally_b
+        && match (loc_id_a, loc_id_b) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        };
+    same_row || same_loc_id || same_rally_compatible_loc
+}
+
+/// Group stages sharing a rally/location into deterministic equivalence classes, choosing each
+/// group's canonical owner (`winner`) by highest `(build_sort_key, stage_id)` and sorting stages
+/// inside each group by `(stage_order, track.row_name, stage_id)`.
+pub(crate) fn group_stages_into_rallies<'a>(
+    stages: &'a [StageMenuInput],
+) -> Vec<ResolvedRallyGroup<'a>> {
     let n = stages.len();
     let mut parent: Vec<usize> = (0..n).collect();
     fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
@@ -848,15 +839,14 @@ pub fn rebuild_registry_from_utoc_with_foreign(
 
     for i in 0..n {
         for j in (i + 1)..n {
-            let same_row = row_keys[i] == row_keys[j];
-            let same_loc_id = loc_id_keys[i].is_some() && loc_id_keys[i] == loc_id_keys[j];
-            let same_rally_compatible_loc = rally_keys[i].is_some()
-                && rally_keys[i] == rally_keys[j]
-                && match (&loc_id_keys[i], &loc_id_keys[j]) {
-                    (Some(a), Some(b)) => a == b,
-                    _ => true,
-                };
-            if same_row || same_loc_id || same_rally_compatible_loc {
+            if should_merge_stage_keys(
+                &row_keys[i],
+                &row_keys[j],
+                loc_id_keys[i].as_deref(),
+                loc_id_keys[j].as_deref(),
+                rally_keys[i].as_deref(),
+                rally_keys[j].as_deref(),
+            ) {
                 uf_union(&mut parent, i, j);
             }
         }
@@ -871,13 +861,7 @@ pub fn rebuild_registry_from_utoc_with_foreign(
     // Build deterministic sorted rally groups:
     // - Each group's canonical location owner (`winner`) is the stage with highest `(build_sort_key, stage_id)`.
     // - Stages inside each group are ordered by `(stage_order, track.row_name, stage_id)` so SS1, SS2, SS3...
-    //   appear in exact rally order across all 9 DataTables and DefaultVariant selects SS1.
-    struct ResolvedRallyGroup<'a> {
-        canonical_loc_row: String,
-        winner: &'a StageMenuInput,
-        stages: Vec<&'a StageMenuInput>,
-    }
-
+    //   appear in exact rally order across all 11 DataTables and DefaultVariant selects SS1.
     let mut resolved_groups: Vec<ResolvedRallyGroup<'_>> = raw_groups
         .into_values()
         .map(|mut group| {
@@ -922,6 +906,256 @@ pub fn rebuild_registry_from_utoc_with_foreign(
                 b.canonical_loc_row.as_str(),
             ))
     });
+
+    resolved_groups
+}
+
+/// Resolve the stage that owns a rally group's country/flag setting:
+/// prefer `winner`, falling back to the highest `(build_sort_key, stage_id)` stage in `group`
+/// that declares `country_row` or `custom_country` (mirroring `logo_owner` / `bg_owner`).
+pub(crate) fn resolve_country_owner<'a>(
+    winner: &'a StageMenuInput,
+    group: &[&'a StageMenuInput],
+) -> Option<&'a StageMenuInput> {
+    let has_country = |s: &StageMenuInput| {
+        s.card.location.country_row.is_some() || s.card.location.custom_country.is_some()
+    };
+    if has_country(winner) {
+        Some(winner)
+    } else {
+        group
+            .iter()
+            .copied()
+            .filter(|s| has_country(s))
+            .max_by(|a, b| {
+                (a.build_sort_key, a.stage_id.as_str())
+                    .cmp(&(b.build_sort_key, b.stage_id.as_str()))
+            })
+    }
+}
+
+/// Deduplicate custom countries across distinct rally groups by case-insensitive `row_name`,
+/// deterministically choosing the owner with highest `(build_sort_key, stage_id)`.
+pub(crate) fn resolve_custom_country_owners<'a>(
+    groups: &[ResolvedRallyGroup<'a>],
+) -> BTreeMap<String, (&'a StageMenuInput, &'a CustomCountryCard)> {
+    let mut custom_owners: BTreeMap<String, (&StageMenuInput, &CustomCountryCard)> =
+        BTreeMap::new();
+    for grp in groups {
+        if let Some(owner) = resolve_country_owner(grp.winner, &grp.stages) {
+            if let Some(cc) = owner.card.location.custom_country.as_ref() {
+                let key = cc.row_name.trim().to_ascii_lowercase();
+                let replace = match custom_owners.get(&key) {
+                    None => true,
+                    Some(&(prev_owner, _)) => (owner.build_sort_key, owner.stage_id.as_str())
+                        > (prev_owner.build_sort_key, prev_owner.stage_id.as_str()),
+                };
+                if replace {
+                    custom_owners.insert(key, (owner, cc));
+                }
+            }
+        }
+    }
+    custom_owners
+}
+
+/// Locate the stock `.utoc` inside `paks_dir` (e.g. `pakchunk1-Windows.utoc`) that holds all 11 stock menu DataTables.
+pub fn find_stock_utoc_with_menu_tables(paks_dir: &Path) -> Result<PathBuf> {
+    let preferred = paks_dir.join("pakchunk1-Windows.utoc");
+    if preferred.exists() {
+        if let Ok(reader) = IoStoreReader::open(&preferred) {
+            if STOCK_TABLES
+                .iter()
+                .all(|t| reader.has_chunk(&make_package_chunk_id(t.chunk_id_be)))
+            {
+                return Ok(preferred);
+            }
+        }
+    }
+
+    if let Ok(rd) = std::fs::read_dir(paks_dir) {
+        let mut candidates: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("utoc"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        candidates.sort();
+        for cand in candidates {
+            if let Ok(reader) = IoStoreReader::open(&cand) {
+                if STOCK_TABLES
+                    .iter()
+                    .all(|t| reader.has_chunk(&make_package_chunk_id(t.chunk_id_be)))
+                {
+                    return Ok(cand);
+                }
+            }
+        }
+    }
+
+    Err(RegistryError::UnsupportedGameVersion(format!(
+        "could not find stock pakchunk containing all {} menu DataTables in {}",
+        STOCK_TABLES.len(),
+        paks_dir.display()
+    )))
+}
+
+/// Read the 11 stock DataTables from `stock_utoc`, merge all installed stage `menu_card`s deterministically,
+/// and write an uncompressed `zz_rsm_registry_P.{utoc,ucas,pak}` (pure DataTables only, zero UI textures)
+/// into `out_dir`.
+pub fn rebuild_registry_from_utoc(
+    stock_utoc: &Path,
+    stages: &[StageMenuInput],
+    out_dir: &Path,
+    base_name: &str,
+) -> Result<(PathBuf, PathBuf, PathBuf)> {
+    let (paths, _) =
+        rebuild_registry_from_utoc_with_foreign(stock_utoc, stages, &[], out_dir, base_name)?;
+    Ok(paths)
+}
+
+/// Read the 11 stock DataTables from `stock_utoc`, merge all installed RSM stage `menu_card`s AND
+/// any opted-in foreign `.utoc` DataTable rows safely (skipping unparseable foreign tables with
+/// clear warnings rather than failing the build), and write `<base_name>.{utoc,ucas,pak}`.
+pub fn rebuild_registry_from_utoc_with_foreign(
+    stock_utoc: &Path,
+    stages: &[StageMenuInput],
+    foreign_utocs: &[PathBuf],
+    out_dir: &Path,
+    base_name: &str,
+) -> Result<((PathBuf, PathBuf, PathBuf), ForeignMergeReport)> {
+    let reader = IoStoreReader::open(stock_utoc)?;
+    let all_imports = reader.read_package_imports()?;
+
+    let load_one = |idx: usize| -> Result<LoadedTable> {
+        let spec = &STOCK_TABLES[idx];
+        let cid = make_package_chunk_id(spec.chunk_id_be);
+        let raw = reader.read_chunk(&cid)?;
+        let pkg = ZenDataTablePackage::parse(&raw)?;
+        let table = DataTableExport::parse(&pkg.export_data, spec.schema)?;
+        let pid = chunk_prefix_to_package_id(spec.chunk_id_be);
+        let imported_packages = all_imports.get(&pid).cloned().unwrap_or_default();
+        Ok(LoadedTable {
+            spec,
+            pkg,
+            table,
+            imported_packages,
+        })
+    };
+
+    let mut dt_levels = load_one(0)?;
+    let mut dt_tracks = load_one(1)?;
+    let mut dt_variants = load_one(2)?;
+    let mut dt_locations = load_one(3)?;
+    let mut dt_textures = load_one(4)?;
+    let mut dt_logos = load_one(5)?;
+    let mut dt_backgrounds = load_one(6)?;
+    let mut dt_calendar = load_one(7)?;
+    let mut dt_loading = load_one(8)?;
+    let mut dt_countries = load_one(9)?;
+    let mut dt_country_flags = load_one(10)?;
+
+    // Snapshot stock row sets before merging RSM rows so foreign diffs only pick up added rows.
+    let stock_rows: Vec<BTreeSet<String>> = if foreign_utocs.is_empty() {
+        Vec::new()
+    } else {
+        vec![
+            dt_levels.row_names_lower(),
+            dt_tracks.row_names_lower(),
+            dt_variants.row_names_lower(),
+            dt_locations.row_names_lower(),
+            dt_textures.row_names_lower(),
+            dt_logos.row_names_lower(),
+            dt_backgrounds.row_names_lower(),
+            dt_calendar.row_names_lower(),
+            dt_loading.row_names_lower(),
+            dt_countries.row_names_lower(),
+            dt_country_flags.row_names_lower(),
+        ]
+    };
+
+    // Build live stock country catalog before adding any RSM custom countries.
+    let country_catalog = CountryCatalog::from_tables(&dt_countries, &dt_country_flags);
+
+    // Pre-validate basic per-stage invariants (including country_row / custom_country on ALL
+    // stages, not just group winners, so broken non-winner cards cannot lurk until winner removal).
+    for st in stages {
+        let card = &st.card;
+        if card.format_version != 1 {
+            return Err(RegistryError::InvalidMenuCard(format!(
+                "unsupported menu_card format_version {}",
+                card.format_version
+            )));
+        }
+        if card.location.effective_row_name().is_empty() {
+            return Err(RegistryError::InvalidMenuCard(format!(
+                "stage '{}' has empty location.row_name / location_id",
+                st.stage_id
+            )));
+        }
+        if card.level.row_name != card.track.row_name {
+            return Err(RegistryError::InvalidMenuCard(format!(
+                "DT_Tracks row_name '{}' must equal DT_Levels row_name '{}'",
+                card.track.row_name, card.level.row_name
+            )));
+        }
+        if card.variants.is_empty() {
+            return Err(RegistryError::InvalidMenuCard(format!(
+                "stage '{}' has zero variants",
+                st.stage_id
+            )));
+        }
+        match (&card.location.country_row, &card.location.custom_country) {
+            (Some(_), Some(_)) => {
+                return Err(RegistryError::InvalidMenuCard(format!(
+                    "stage '{}': location.country_row and location.custom_country are mutually exclusive",
+                    st.stage_id
+                )));
+            }
+            (Some(cr), None) => {
+                country_catalog.resolve_stock(&st.stage_id, cr)?;
+            }
+            (None, Some(cc)) => {
+                country_catalog.validate_custom(&st.stage_id, cc)?;
+            }
+            (None, None) => {}
+        }
+    }
+
+    let resolved_groups = group_stages_into_rallies(stages);
+
+    // Pre-pass: deduplicate custom countries across distinct rally groups by case-insensitive
+    // row_name, choosing the deterministic owner with highest `(build_sort_key, stage_id)`, and
+    // emit their `DT_CountryFlags` + `DT_Countries` rows in deterministic key order.
+    let custom_owners = resolve_custom_country_owners(&resolved_groups);
+    for (_, (_, cc)) in &custom_owners {
+        let canonical_row = cc.row_name.trim();
+        let flag_entry = TextureEntry {
+            row_name: canonical_row.to_string(),
+            template_row: "Wales".to_string(),
+            package_path: cc.flag.package_path.trim().to_string(),
+            asset_name: cc.flag.asset_name.trim().to_string(),
+        };
+        dt_country_flags.append_soft_object_row(&flag_entry)?;
+
+        let mut country_row = dt_countries.find_row("Wales")?;
+        country_row.set(0, PropValue::Text(FTextValue::plain(cc.name.trim())));
+        let icon_ref = dt_countries.db_ref("CountryFlags", canonical_row);
+        country_row.set(1, icon_ref);
+        country_row.set(
+            2,
+            if cc.available_to_player {
+                PropValue::Bool(true)
+            } else {
+                PropValue::Zero
+            },
+        );
+        dt_countries.push_row(canonical_row, country_row)?;
+    }
 
     // Populate per-stage entries into DT_Levels, DT_TracksTextures, DT_Tracks, DT_TracksVariants, DT_LoadingScreen
     // in exact deterministic group + stage_order sequence.
@@ -1185,6 +1419,23 @@ pub fn rebuild_registry_from_utoc_with_foreign(
             }
         }
 
+        // Shared rally country / flag (field 4: Country -> Countries::<row>)
+        if let Some(country_owner) = resolve_country_owner(winner, &group) {
+            if let Some(cr) = country_owner.card.location.country_row.as_deref() {
+                let canonical = country_catalog.resolve_stock(&country_owner.stage_id, cr)?;
+                let country_ref = dt_locations.db_ref("Countries", canonical);
+                loc_row.set(4, country_ref);
+            } else if let Some(cc) = country_owner.card.location.custom_country.as_ref() {
+                let key = cc.row_name.trim().to_ascii_lowercase();
+                let canonical = custom_owners
+                    .get(&key)
+                    .map(|(_, winning_cc)| winning_cc.row_name.trim())
+                    .unwrap_or_else(|| cc.row_name.trim());
+                let country_ref = dt_locations.db_ref("Countries", canonical);
+                loc_row.set(4, country_ref);
+            }
+        }
+
         // All tracks and variants in this rally in deterministic sorted order
         let mut track_refs = Vec::with_capacity(group.len());
         let mut loc_variants: Vec<String> = Vec::new();
@@ -1271,6 +1522,8 @@ pub fn rebuild_registry_from_utoc_with_foreign(
         dt_backgrounds,
         dt_calendar,
         dt_loading,
+        dt_countries,
+        dt_country_flags,
     ];
 
     let mut foreign_report = ForeignMergeReport::default();
@@ -1503,5 +1756,303 @@ mod surface_weather_tests {
         let mut val = serde_json::to_value(&v2).unwrap();
         val["some_future_field"] = serde_json::json!({"x": 1});
         let _: VariantCard = serde_json::from_value(val).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod flag_proptests {
+    use super::*;
+    use crate::menu_card::{FlagTextureCard, LevelCard, LocationCard, StageChannel, TrackCard};
+    use proptest::prelude::*;
+
+    fn make_stage(
+        stage_id: &str,
+        rally_id: Option<&str>,
+        loc_row: &str,
+        loc_id: Option<&str>,
+        build_counter: u64,
+        stage_order: Option<u32>,
+        country_row: Option<&str>,
+        custom_country: Option<CustomCountryCard>,
+    ) -> StageMenuInput {
+        StageMenuInput {
+            stage_id: stage_id.to_string(),
+            rally_id: rally_id.map(str::to_string),
+            stage_order,
+            build_sort_key: (build_counter, 2026, 12, 19, 12, 0),
+            card: MenuCard {
+                format_version: 1,
+                channel: StageChannel::Release,
+                menu_art_approved: None,
+                menu_art_approved_by: None,
+                menu_art_approved_at_utc: None,
+                surface: Some(SurfacePreset::Tarmac),
+                stage_order,
+                level: LevelCard {
+                    row_name: format!("Lvl_{stage_id}"),
+                    template_row: "WelesS4HafrenSouth".to_string(),
+                    package_path: format!("/Game/RSM/r/{stage_id}/Lvl_{stage_id}"),
+                    asset_name: format!("Lvl_{stage_id}"),
+                },
+                location: LocationCard {
+                    row_name: loc_row.to_string(),
+                    location_id: loc_id.map(str::to_string),
+                    template_row: "Alsace".to_string(),
+                    surface: None,
+                    name: loc_row.to_string(),
+                    history_and_trivia: "Prop test".to_string(),
+                    logo: None,
+                    background: None,
+                    country_row: country_row.map(str::to_string),
+                    custom_country,
+                },
+                track: TrackCard {
+                    row_name: format!("Lvl_{stage_id}"),
+                    template_row: "WalesS4HafrenSouth".to_string(),
+                    name: stage_id.to_string(),
+                    map_texture_row: None,
+                    track_image_row: None,
+                    lobby_track_image_row: None,
+                },
+                variants: vec![VariantCard {
+                    row_name: format!("Var_{stage_id}"),
+                    template_row: "WelesS4HafrenSouthFullForward".to_string(),
+                    surface_template_row: "AlsaceS2MunsterFullForward".to_string(),
+                    surface: None,
+                    name: "SS1".to_string(),
+                    stage_name: stage_id.to_string(),
+                    length_km: 5.0,
+                    average_road_width_m: 4.5,
+                    elevation_min_m: 100.0,
+                    elevation_max_m: 200.0,
+                    elevation_start_m: 150.0,
+                    start_lat: 44.0,
+                    start_lon: 2.0,
+                    sectors_km: vec![2.5, 2.5],
+                    variant_image_row: None,
+                    lobby_variant_image_row: None,
+                    map_small_row: None,
+                    elevation_map_row: None,
+                    weather_config_row: None,
+                    surface_shares: None,
+                    sector_surfaces: None,
+                }],
+                tracks_textures: vec![],
+                loading_screen: None,
+                terrain_accuracy: None,
+            },
+        }
+    }
+
+    fn group_signature(groups: &[ResolvedRallyGroup<'_>]) -> Vec<(String, String, Vec<String>)> {
+        groups
+            .iter()
+            .map(|g| {
+                (
+                    g.canonical_loc_row.clone(),
+                    g.winner.stage_id.clone(),
+                    g.stages.iter().map(|s| s.stage_id.clone()).collect(),
+                )
+            })
+            .collect()
+    }
+
+    proptest! {
+        #[test]
+        fn grouping_and_custom_owners_are_permutation_invariant(
+            builds in prop::collection::vec(1u64..100, 6..=6),
+            perm_seed in any::<u64>(),
+        ) {
+            let custom_a = CustomCountryCard {
+                row_name: "RsmCorsica".to_string(),
+                name: "Corsica A".to_string(),
+                flag: FlagTextureCard {
+                    package_path: "/Game/RSM/corsica/s0/UI/T_Flag_RsmCorsica".to_string(),
+                    asset_name: "T_Flag_RsmCorsica".to_string(),
+                },
+                available_to_player: false,
+            };
+            let custom_b = CustomCountryCard {
+                row_name: "rsmcorsica".to_string(),
+                name: "Corsica B".to_string(),
+                flag: FlagTextureCard {
+                    package_path: "/Game/RSM/other/s5/UI/T_Flag_RsmCorsica".to_string(),
+                    asset_name: "T_Flag_RsmCorsica".to_string(),
+                },
+                available_to_player: true,
+            };
+            let base = vec![
+                make_stage("s0", Some("corsica"), "RsmCorsicaLoc", Some("corsica_loc"), builds[0], Some(1), None, Some(custom_a)),
+                make_stage("s1", Some("corsica"), "RsmCorsicaLoc", None, builds[1], Some(2), None, None),
+                make_stage("s2_legacy", Some("rsmtest"), "RsmTest", None, builds[2], None, None, None),
+                make_stage("s3_fr", Some("rsmtest"), "RsmTestFR", Some("RsmTestFR"), builds[3], None, Some("France"), None),
+                make_stage("s4_jp", Some("rsmtest"), "RsmTestJP", Some("RsmTestJP"), builds[4], None, Some("Japan"), None),
+                make_stage("s5_other", Some("other"), "OtherLoc", Some("other_loc"), builds[5], Some(1), None, Some(custom_b)),
+            ];
+
+            // Deterministic Fisher-Yates shuffle from perm_seed
+            let mut permuted = base.clone();
+            let mut state = perm_seed ^ 0x9e37_79b9_7f4a_7c15;
+            for i in (1..permuted.len()).rev() {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let j = (state as usize) % (i + 1);
+                permuted.swap(i, j);
+            }
+
+            let g_base = group_stages_into_rallies(&base);
+            let g_perm = group_stages_into_rallies(&permuted);
+            prop_assert_eq!(group_signature(&g_base), group_signature(&g_perm));
+
+            // Legacy rsmtest MUST stay isolated from RsmTestFR and RsmTestJP (3 separate TEST groups + 2 other rallies = 5 groups)
+            prop_assert_eq!(g_base.len(), 5);
+            for grp in &g_base {
+                let ids: Vec<&str> = grp.stages.iter().map(|s| s.stage_id.as_str()).collect();
+                if ids.contains(&"s2_legacy") {
+                    prop_assert_eq!(ids.as_slice(), &["s2_legacy"]);
+                }
+                if ids.contains(&"s3_fr") {
+                    prop_assert_eq!(ids.as_slice(), &["s3_fr"]);
+                }
+                if ids.contains(&"s4_jp") {
+                    prop_assert_eq!(ids.as_slice(), &["s4_jp"]);
+                }
+            }
+
+            // Custom owners deduplication must be permutation-invariant and pick highest (build_sort_key, stage_id)
+            let o_base = resolve_custom_country_owners(&g_base);
+            let o_perm = resolve_custom_country_owners(&g_perm);
+            prop_assert_eq!(o_base.len(), 1);
+            prop_assert_eq!(o_base["rsmcorsica"].0.stage_id.as_str(), o_perm["rsmcorsica"].0.stage_id.as_str());
+            prop_assert_eq!(o_base["rsmcorsica"].1.row_name.as_str(), o_perm["rsmcorsica"].1.row_name.as_str());
+            // Regardless of builds[0] vs builds[1], corsica group's country_owner is s0 (fallback from s1 if s1 wins!)
+            let expected_owner = if (builds[0], "s0") > (builds[5], "s5_other") { "s0" } else { "s5_other" };
+            prop_assert_eq!(o_base["rsmcorsica"].0.stage_id.as_str(), expected_owner);
+        }
+
+        #[test]
+        fn country_catalog_resolves_all_case_variants_deterministically(
+            case_mask in any::<u32>(),
+            idx in 0usize..15,
+        ) {
+            const QUIRKS: &[&str] = &[
+                "FinlAnd",
+                "IcelAnd",
+                "IrelAnd",
+                "PolAnd",
+                "ThailAnd",
+                "Burkinafaso",
+                "Costarica",
+                "Elsalvador",
+                "Sanmarino",
+                "SaotomeAndPrincipe",
+                "Srilanka",
+                "UnitedArabemirates",
+                "Vaticancity",
+                "SaintVincentAndThegrenadines",
+                "CoteDivoire",
+            ];
+            let mut cat = CountryCatalog::default();
+            for &name in QUIRKS {
+                cat.stock_countries
+                    .insert(name.to_ascii_lowercase(), name.to_string());
+                cat.stock_flags.insert(name.to_ascii_lowercase());
+            }
+            let target = QUIRKS[idx];
+            let flipped: String = target
+                .chars()
+                .enumerate()
+                .map(|(i, c)| {
+                    if ((case_mask >> (i % 32)) & 1) != 0 {
+                        c.to_ascii_uppercase()
+                    } else {
+                        c.to_ascii_lowercase()
+                    }
+                })
+                .collect();
+            let resolved = cat.resolve_stock("st", &flipped).unwrap();
+            prop_assert_eq!(resolved, target);
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    fn should_merge_compact(
+        row_a: u8,
+        row_b: u8,
+        loc_a: Option<u8>,
+        loc_b: Option<u8>,
+        is_rsmtest_a: bool,
+        rally_a: Option<u8>,
+        rally_b: Option<u8>,
+    ) -> bool {
+        let same_row = row_a == row_b;
+        let same_loc_id = loc_a.is_some() && loc_a == loc_b;
+        let same_rally_compatible_loc = !is_rsmtest_a
+            && rally_a.is_some()
+            && rally_a == rally_b
+            && match (loc_a, loc_b) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            };
+        same_row || same_loc_id || same_rally_compatible_loc
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn proof_rsmtest_isolation_n4() {
+        // Stage 0: legacy rsmtest (row=0, loc=None, rally=Some(0) [rsmtest])
+        // Stages 1..4: country-scoped RsmTest<CC> (row in 1..=3, loc=Some(row), rally=Some(0) [rsmtest])
+        let r1: u8 = kani::any();
+        let r2: u8 = kani::any();
+        let r3: u8 = kani::any();
+        kani::assume(r1 >= 1 && r1 <= 3);
+        kani::assume(r2 >= 1 && r2 <= 3);
+        kani::assume(r3 >= 1 && r3 <= 3);
+
+        let rows = [0u8, r1, r2, r3];
+        let locs = [None, Some(r1), Some(r2), Some(r3)];
+        let rallies = [Some(0u8); 4];
+
+        let mut parent = [0usize, 1, 2, 3];
+        for i in 0..4 {
+            for j in (i + 1)..4 {
+                if should_merge_compact(
+                    rows[i],
+                    rows[j],
+                    locs[i],
+                    locs[j],
+                    true,
+                    rallies[i],
+                    rallies[j],
+                ) {
+                    let mut ra = i;
+                    while parent[ra] != ra {
+                        ra = parent[ra];
+                    }
+                    let mut rb = j;
+                    while parent[rb] != rb {
+                        rb = parent[rb];
+                    }
+                    if ra != rb {
+                        parent[rb] = ra;
+                    }
+                }
+            }
+        }
+        let mut root0 = 0usize;
+        while parent[root0] != root0 {
+            root0 = parent[root0];
+        }
+        for k in 1..4 {
+            let mut rk = k;
+            while parent[rk] != rk {
+                rk = parent[rk];
+            }
+            assert!(
+                rk != root0,
+                "legacy rsmtest stage 0 must never merge with country-scoped RsmTest<CC>"
+            );
+        }
     }
 }

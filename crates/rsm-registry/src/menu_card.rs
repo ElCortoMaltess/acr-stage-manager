@@ -234,6 +234,107 @@ pub struct LevelCard {
     pub asset_name: String,
 }
 
+/// Custom flag texture reference inside [`CustomCountryCard`].
+/// Using a dedicated struct avoids redundant `row_name` / `template_row` fields while keeping
+/// strict deserialization on [`TextureEntry`]. Serde ignores unknown fields by default, so JSON
+/// payloads that also include `row_name` / `template_row` keys still deserialize cleanly.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlagTextureCard {
+    pub package_path: String,
+    pub asset_name: String,
+}
+
+/// Optional custom / regional country entry registered into `DT_Countries` and `DT_CountryFlags`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CustomCountryCard {
+    /// UE `DT_Countries` / `DT_CountryFlags` row name (ASCII, e.g. `"RsmCorsica"`).
+    pub row_name: String,
+    /// Human-readable country/region display name (e.g. `"Corsica"`).
+    pub name: String,
+    /// Cooked `100x75` BGRA8 (or DXT) flag texture asset inside the stage's `.utoc`/`.ucas`.
+    pub flag: FlagTextureCard,
+    /// Whether this country appears in the player nationality picker (`false` by default,
+    /// matching stock `Wales` with `PropValue::Zero`).
+    #[serde(default)]
+    pub available_to_player: bool,
+}
+
+/// Safe UE ASCII identifier segment (`1..=64` chars, `[A-Za-z0-9_-]`).
+pub fn is_safe_ue_identifier(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg.len() <= 64
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Validate syntactic & safety invariants of a [`CustomCountryCard`] shared across `rsm-core` and
+/// `rsm-registry`: non-empty ASCII `row_name` / `flag.package_path` / `flag.asset_name`, no path
+/// traversal or control characters, `/Game/` prefix, and FName byte cap (`<= 256` B).
+pub fn validate_custom_country_fields(cc: &CustomCountryCard) -> std::result::Result<(), String> {
+    const MAX_FNAME_BYTES: usize = 256;
+    const MAX_DISPLAY_NAME_CHARS: usize = 128;
+
+    let rn = cc.row_name.trim();
+    if !is_safe_ue_identifier(rn) {
+        return Err(format!(
+            "location.custom_country.row_name '{}' must be a non-empty ASCII UE identifier (1..=64 chars of [A-Za-z0-9_-])",
+            cc.row_name
+        ));
+    }
+
+    let display = cc.name.trim();
+    if display.is_empty() || display.chars().count() > MAX_DISPLAY_NAME_CHARS {
+        return Err(format!(
+            "location.custom_country.name '{}' must be non-empty and at most {MAX_DISPLAY_NAME_CHARS} characters",
+            cc.name
+        ));
+    }
+    if display.chars().any(|c| c.is_control()) {
+        return Err(
+            "location.custom_country.name must not contain control characters".to_string(),
+        );
+    }
+
+    let pkg = cc.flag.package_path.trim();
+    if pkg.is_empty()
+        || !pkg.is_ascii()
+        || pkg.len() > MAX_FNAME_BYTES
+        || pkg.contains("..")
+        || pkg.contains('\\')
+        || pkg.contains(':')
+        || pkg.bytes().any(|b| b == 0 || b.is_ascii_control())
+    {
+        return Err(format!(
+            "location.custom_country.flag.package_path '{}' must be a safe ASCII UE package path (<= {MAX_FNAME_BYTES} B, no '..', '\\', ':', or control chars)",
+            cc.flag.package_path
+        ));
+    }
+    let lower = pkg.to_ascii_lowercase();
+    let Some(rel) = lower.strip_prefix("/game/") else {
+        return Err(format!(
+            "location.custom_country.flag.package_path '{}' must start with /Game/",
+            cc.flag.package_path
+        ));
+    };
+    if rel.is_empty() || rel.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..") {
+        return Err(format!(
+            "location.custom_country.flag.package_path '{}' contains empty or invalid path segments",
+            cc.flag.package_path
+        ));
+    }
+
+    let asset = cc.flag.asset_name.trim();
+    if !is_safe_ue_identifier(asset) {
+        return Err(format!(
+            "location.custom_country.flag.asset_name '{}' must be a non-empty ASCII UE identifier (1..=64 chars of [A-Za-z0-9_-])",
+            cc.flag.asset_name
+        ));
+    }
+
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LocationCard {
     pub row_name: String,
@@ -251,6 +352,14 @@ pub struct LocationCard {
     pub logo: Option<TextureEntry>,
     #[serde(default)]
     pub background: Option<TextureEntry>,
+    /// Optional stock ACR `DT_Countries` row name (case-insensitive, e.g. `"France"`, `"Japan"`,
+    /// `"Finland"`). Mutually exclusive with `custom_country`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country_row: Option<String>,
+    /// Optional custom / regional country & cooked flag texture registered into `DT_Countries`
+    /// and `DT_CountryFlags`. Mutually exclusive with `country_row`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_country: Option<CustomCountryCard>,
 }
 
 impl LocationCard {
