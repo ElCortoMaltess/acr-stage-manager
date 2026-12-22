@@ -260,6 +260,18 @@ pub struct AppViewState {
     pub recipe_tools_modal: Option<(String, String, PathBuf)>,
     /// File names currently dragged over the window (drop zone overlay). Empty = no drag.
     pub drop_hover_files: Vec<String>,
+    /// Available newer RSM Stage Manager release (populated asynchronously on launch or manual check).
+    pub manager_update_available: Option<crate::updater::UpdateManifest>,
+    /// User clicked "Later" on the Stage Manager update banner for this session.
+    pub manager_update_dismissed: bool,
+    /// True while a background update check is in flight.
+    pub manager_update_checking: bool,
+    /// True while downloading/verifying/staging a Stage Manager self-update.
+    pub manager_update_applying: bool,
+    /// Short manual-check / progress status line (e.g. "Up to date (v0.1.4)").
+    pub manager_update_status: Option<String>,
+    /// Actionable self-update error (shown alongside the Download page fallback).
+    pub manager_update_error: Option<String>,
 }
 
 impl Default for AppViewState {
@@ -295,6 +307,12 @@ impl Default for AppViewState {
             deep_link_stage_id: None,
             recipe_tools_modal: None,
             drop_hover_files: Vec::new(),
+            manager_update_available: None,
+            manager_update_dismissed: false,
+            manager_update_checking: false,
+            manager_update_applying: false,
+            manager_update_status: None,
+            manager_update_error: None,
         }
     }
 }
@@ -345,6 +363,12 @@ fn base_detected_state() -> AppViewState {
         deep_link_stage_id: None,
         recipe_tools_modal: None,
         drop_hover_files: Vec::new(),
+        manager_update_available: None,
+        manager_update_dismissed: false,
+        manager_update_checking: false,
+        manager_update_applying: false,
+        manager_update_status: None,
+        manager_update_error: None,
     }
 }
 

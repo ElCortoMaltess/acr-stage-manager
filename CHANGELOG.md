@@ -2,7 +2,12 @@
 
 All notable changes to **RSM Stage Manager** are documented in this file.
 
-## [0.1.4] - 2026-12-19
+## [0.1.4] - 2026-12-22
+
+### In-App Auto-Updater
+- **Non-blocking startup & manual update checks (`updater.rs`):** Checks `https://rallystudiomaker.com/updates/manager-latest.json` (`rsm_manager_update_manifest/1`) asynchronously on launch (silent when offline; never blocks opening `.rsmstage` packs) plus manual **UPDATES** / **CHECK FOR UPDATES** triggers in the top bar and About dialog.
+- **Strict HTTPS allowlist & cryptographic verification:** Enforces `https://rallystudiomaker.com/` only in production (rejecting `http://`, foreign hosts, credentialed URLs, and path escapes; loopback `http://127.0.0.1:`/`localhost:` permitted only via explicit `RSM_MANAGER_UPDATE_URL` override). Verifies exact SHA-256 (and `zip_bytes` when declared) before extracting, deleting temp files immediately on any mismatch.
+- **Safe 1-click self-update with rollback:** Extracts into `<exe_dir>\.rsm_update_staging\` with strict zip-slip, symlink, and zip-bomb checks, validates Windows PE `MZ` headers on `rsm-manager.exe` (and optional `rsm-packer.exe`), verifies folder write access upfront (falling back cleanly to `https://rallystudiomaker.com/manager/` on read-only folders), and swaps via a detached `.cmd` helper with `.old` backup and rollback while preserving installed stages, settings, and verify cache.
 
 ### World Country Flags, Custom Regional Flags & Legacy `rsmtest` Isolation
 - **11-table Zen IoStore registry engine (`rsm-registry`):** Expanded stock DataTable merging from 9 to 11 tables by adding `DT_Countries` (`SCHEMA_DT_COUNTRIES`) and `DT_CountryFlags` (`SCHEMA_SOFT_OBJ_ROW`), with verified bit-exact stock round-trip including wide UTF-16LE `FName` `T_CôteIvoire`.

@@ -7,6 +7,7 @@ mod settings;
 mod state;
 mod theme;
 mod ui;
+mod updater;
 
 use std::path::PathBuf;
 use std::process::ExitCode;

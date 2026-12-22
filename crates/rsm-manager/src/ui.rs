@@ -53,6 +53,10 @@ use crate::theme::{
     INFO_BORDER, INFO_FG, OK_BG, OK_BORDER, OK_FG, PURE_WHITE, STATUS_OK, SURFACE_CARD,
     SURFACE_ELEVATED, SURFACE_INSET, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
+use crate::updater::{
+    check_for_update, download_and_stage_update, launch_update_swap_helper, resolve_manifest_url,
+    StagedUpdate, UpdateCheckOutcome, UpdateManifest, DOWNLOAD_PAGE_URL,
+};
 
 pub const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/rsm_manager_icon.png");
 
@@ -299,6 +303,8 @@ pub struct RsmManagerApp {
     open_started: Option<Instant>,
     verify_cache: Option<VerifyCache>,
     last_open_from_cache: bool,
+    manager_update_check_rx: Option<Receiver<(bool, UpdateCheckOutcome)>>,
+    manager_update_apply_rx: Option<Receiver<Result<StagedUpdate, String>>>,
 }
 
 fn is_rsmstage_file(path: &Path) -> bool {
@@ -436,6 +442,8 @@ impl RsmManagerApp {
             open_started: None,
             verify_cache: Some(VerifyCache::new(&app_data_dir())),
             last_open_from_cache: false,
+            manager_update_check_rx: None,
+            manager_update_apply_rx: None,
         };
 
         if let Err(err) = fixed_block::verify_fixed_block() {
@@ -451,6 +459,7 @@ impl RsmManagerApp {
         let trust_dir = app_data_dir().join("trust");
         app.state.catalog = load_cached_community_catalog(&trust_dir);
         app.start_catalog_refresh();
+        app.start_manager_update_check(false);
 
         app.refresh_from_disk();
 
@@ -493,6 +502,144 @@ impl RsmManagerApp {
             let _ = refresh_versions_feed_to_path(&versions_dest);
             let _ = refresh_tx.send(snapshot);
         });
+    }
+
+    fn start_manager_update_check(&mut self, manual: bool) {
+        if self.headless_mode || self.manager_update_check_rx.is_some() || self.state.manager_update_applying {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.manager_update_check_rx = Some(rx);
+        self.state.manager_update_checking = true;
+        if manual {
+            self.state.manager_update_dismissed = false;
+            self.state.manager_update_error = None;
+            self.state.manager_update_status = Some("Checking for Stage Manager updates...".to_string());
+        }
+        thread::spawn(move || {
+            let outcome = check_for_update();
+            let _ = tx.send((manual, outcome));
+        });
+    }
+
+    fn start_manager_update_apply(&mut self, manifest: UpdateManifest) {
+        if self.headless_mode
+            || self.manager_update_apply_rx.is_some()
+            || self.worker_rx.is_some()
+            || self.open_rx.is_some()
+        {
+            return;
+        }
+        let exe_dir = match std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        {
+            Some(d) => d,
+            None => {
+                self.state.manager_update_error = Some(
+                    "Could not determine rsm-manager.exe folder. Please update from the Download page."
+                        .to_string(),
+                );
+                return;
+            }
+        };
+        let (_, allow_loopback) = resolve_manifest_url();
+        let (tx, rx) = mpsc::channel();
+        self.manager_update_apply_rx = Some(rx);
+        self.state.manager_update_applying = true;
+        self.state.manager_update_error = None;
+        self.state.manager_update_status = Some(format!(
+            "Downloading and verifying RSM Stage Manager v{}...",
+            manifest.version
+        ));
+        thread::spawn(move || {
+            let res = download_and_stage_update(&manifest, &exe_dir, allow_loopback);
+            let _ = tx.send(res);
+        });
+    }
+
+    fn poll_manager_updater(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.manager_update_check_rx {
+            match rx.try_recv() {
+                Ok((manual, outcome)) => {
+                    self.manager_update_check_rx = None;
+                    self.state.manager_update_checking = false;
+                    match outcome {
+                        UpdateCheckOutcome::UpdateAvailable(manifest) => {
+                            self.state.manager_update_status = Some(format!(
+                                "Update available: v{}",
+                                manifest.version
+                            ));
+                            self.state.manager_update_error = None;
+                            self.state.manager_update_available = Some(manifest);
+                            if manual {
+                                self.state.manager_update_dismissed = false;
+                            }
+                        }
+                        UpdateCheckOutcome::UpToDate { current, .. } => {
+                            self.state.manager_update_available = None;
+                            if manual {
+                                let msg = format!("RSM Stage Manager is up to date (v{current}).");
+                                self.state.manager_update_status = Some(msg.clone());
+                                self.state.status_note = Some(msg);
+                            }
+                        }
+                        UpdateCheckOutcome::Failed(reason) => {
+                            // Automatic startup check is strictly silent on offline/network error.
+                            if manual {
+                                self.state.manager_update_status = Some(format!("Update check failed: {reason}"));
+                                self.state.status_note = Some(format!(
+                                    "Could not check for updates: {reason}"
+                                ));
+                            }
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(120));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.manager_update_check_rx = None;
+                    self.state.manager_update_checking = false;
+                }
+            }
+        }
+
+        if let Some(rx) = &self.manager_update_apply_rx {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.manager_update_apply_rx = None;
+                    match result {
+                        Ok(staged) => match launch_update_swap_helper(&staged) {
+                            Ok(_) => {
+                                self.state.manager_update_status = Some(format!(
+                                    "Restarting into RSM Stage Manager v{}...",
+                                    staged.version
+                                ));
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                            Err(e) => {
+                                self.state.manager_update_applying = false;
+                                self.state.manager_update_error = Some(e);
+                            }
+                        },
+                        Err(e) => {
+                            self.state.manager_update_applying = false;
+                            self.state.manager_update_error = Some(e);
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.manager_update_apply_rx = None;
+                    self.state.manager_update_applying = false;
+                }
+            }
+        }
     }
 
     fn enqueue_startup_packs(&mut self, cli_packs: Vec<PathBuf>, beside_packs: Vec<PathBuf>) {
@@ -557,6 +704,8 @@ impl RsmManagerApp {
             open_started: None,
             verify_cache: None,
             last_open_from_cache: false,
+            manager_update_check_rx: None,
+            manager_update_apply_rx: None,
         }
     }
 
@@ -2173,6 +2322,7 @@ impl RsmManagerApp {
         self.ensure_initialized(ctx);
         if !self.headless_mode {
             self.poll_worker(ctx);
+            self.poll_manager_updater(ctx);
         }
         self.poll_opening(ctx);
 
@@ -2391,6 +2541,34 @@ impl RsmManagerApp {
                 });
                 if about_resp.clicked() {
                     self.state.about_open = !self.state.about_open;
+                }
+
+                ui.add_space(8.0);
+                let upd_enabled =
+                    !self.state.manager_update_checking && !self.state.manager_update_applying;
+                let upd_lbl = if self.state.manager_update_checking {
+                    "CHECKING..."
+                } else if self.state.manager_update_available.is_some() {
+                    "UPDATE !"
+                } else {
+                    "UPDATES"
+                };
+                let upd_resp = compact_button(ui, upd_lbl, 32.0, upd_enabled);
+                upd_resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        upd_enabled,
+                        "Check for RSM Stage Manager updates",
+                    )
+                });
+                if upd_resp.clicked() && !self.headless_mode {
+                    if self.state.manager_update_available.is_some()
+                        && self.state.manager_update_dismissed
+                    {
+                        self.state.manager_update_dismissed = false;
+                    } else {
+                        self.start_manager_update_check(true);
+                    }
                 }
 
                 ui.add_space(8.0);
@@ -2851,7 +3029,141 @@ impl RsmManagerApp {
         self.last_main_scroll_offset_y = scroll_out.state.offset.y;
     }
 
+    fn render_manager_update_banner(&mut self, ui: &mut Ui) {
+        let Some(manifest) = self.state.manager_update_available.clone() else {
+            return;
+        };
+        if self.state.manager_update_dismissed && self.state.manager_update_error.is_none() {
+            return;
+        }
+
+        let mut click_update = false;
+        let mut click_download_page = false;
+        let mut click_later = false;
+
+        let applying = self.state.manager_update_applying;
+        let busy_with_stage = self.worker_rx.is_some() || self.open_rx.is_some();
+        let can_apply = !applying && !busy_with_stage;
+        let has_error = self.state.manager_update_error.is_some();
+
+        let (bg, border, accent) = if has_error {
+            (ALERT_BG, ALERT_BORDER, ALERT_FG)
+        } else {
+            (GOLD_SUBTLE_BG, GOLD_BORDER, GOLD)
+        };
+
+        let frame_resp = Frame::new()
+            .fill(bg)
+            .stroke(Stroke::new(1.0_f32, border))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin {
+                left: 16,
+                right: 12,
+                top: 10,
+                bottom: 10,
+            })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    render_pill(
+                        ui,
+                        if has_error {
+                            "UPDATE ERROR"
+                        } else {
+                            "UPDATE AVAILABLE"
+                        },
+                        SURFACE_ELEVATED,
+                        accent,
+                        border,
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "RSM STAGE MANAGER v{} AVAILABLE  (CURRENT v{})",
+                            manifest.version,
+                            env!("CARGO_PKG_VERSION")
+                        ))
+                        .font(font_black(12.5))
+                        .color(TEXT_PRIMARY),
+                    );
+                });
+
+                if !manifest.notes.is_empty() && !has_error {
+                    ui.add_space(4.0);
+                    for note in manifest.notes.iter().take(3) {
+                        ui.label(
+                            RichText::new(format!("\u{2022}  {note}"))
+                                .font(font_regular(12.0))
+                                .color(TEXT_SECONDARY),
+                        );
+                    }
+                }
+
+                if applying {
+                    ui.add_space(6.0);
+                    let status = self
+                        .state
+                        .manager_update_status
+                        .as_deref()
+                        .unwrap_or("Downloading, verifying SHA-256, and staging update...");
+                    ui.label(RichText::new(status).font(font_mono(11.5)).color(GOLD));
+                } else if let Some(err) = &self.state.manager_update_error {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(err).font(font_regular(12.0)).color(ALERT_FG));
+                } else if busy_with_stage {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Finish the active stage operation before updating.")
+                            .font(font_regular(11.5))
+                            .color(TEXT_MUTED),
+                    );
+                }
+
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    let update_lbl = if applying {
+                        "UPDATING..."
+                    } else if has_error {
+                        "RETRY UPDATE"
+                    } else {
+                        "UPDATE NOW"
+                    };
+                    if primary_button(ui, update_lbl, 30.0, can_apply).clicked() {
+                        click_update = true;
+                    }
+                    ui.add_space(6.0);
+                    if secondary_button(ui, "DOWNLOAD PAGE", 30.0, true).clicked() {
+                        click_download_page = true;
+                    }
+                    ui.add_space(6.0);
+                    if compact_button(ui, "LATER", 30.0, !applying).clicked() {
+                        click_later = true;
+                    }
+                });
+            });
+
+        let b_rect = frame_resp.response.rect;
+        let left_bar = Rect::from_min_max(
+            Pos2::new(b_rect.min.x, b_rect.min.y + 3.0),
+            Pos2::new(b_rect.min.x + 3.0, b_rect.max.y - 3.0),
+        );
+        ui.painter().rect_filled(left_bar, 1.5, accent);
+
+        if click_update && !self.headless_mode {
+            self.start_manager_update_apply(manifest);
+        } else if click_download_page && !self.headless_mode {
+            open_https_url(DOWNLOAD_PAGE_URL);
+        } else if click_later {
+            self.state.manager_update_dismissed = true;
+            self.state.manager_update_error = None;
+        }
+        ui.add_space(10.0);
+    }
+
     fn render_main_sheet_contents(&mut self, ui: &mut Ui) {
+        // Non-intrusive Stage Manager self-update prompt (when a newer version is available)
+        self.render_manager_update_banner(ui);
+
         // Prominent green confirmation banner (INSTALLED & REGISTERED / REGISTRY REBUILT)
         if let Some(success) = self.state.success_banner.clone() {
             let mut dismiss = false;
@@ -6275,7 +6587,7 @@ impl RsmManagerApp {
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(Margin::same(24))
                     .show(ui, |ui| {
-                        ui.set_width(500.0);
+                        ui.set_width(540.0);
                         ui.label(
                             RichText::new("RSM STAGE MANAGER")
                                 .font(font_black(19.0))
@@ -6313,8 +6625,29 @@ impl RsmManagerApp {
                                 .font(font_mono(11.5))
                                 .color(TEXT_MUTED),
                         );
+                        if let Some(upd_status) = &self.state.manager_update_status {
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(format!("Updates:  {upd_status}"))
+                                    .font(font_mono(11.5))
+                                    .color(GOLD),
+                            );
+                        }
                         ui.add_space(18.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            let can_check = !self.state.manager_update_checking
+                                && !self.state.manager_update_applying;
+                            let check_lbl = if self.state.manager_update_checking {
+                                "CHECKING..."
+                            } else {
+                                "CHECK FOR UPDATES"
+                            };
+                            if secondary_button(ui, check_lbl, 34.0, can_check).clicked()
+                                && !self.headless_mode
+                            {
+                                self.start_manager_update_check(true);
+                            }
+                            ui.add_space(6.0);
                             if secondary_button(ui, "COPY DIAGNOSTICS", 34.0, true).clicked()
                                 && !self.headless_mode
                             {
@@ -6846,6 +7179,49 @@ mod tests {
         run_frame(&ctx, &mut app);
         assert!(matches!(app.state.screen, ScreenState::ActionPreview(_)));
         assert!(app.last_open_from_cache, "second open of unchanged file must hit cache");
+    }
+
+    #[test]
+    fn manager_update_banner_renders_cleanly_in_available_and_error_states() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts_and_style(&ctx);
+
+        let mut app = headless_app_with_game(&tmp);
+        app.state.manager_update_available = Some(crate::updater::UpdateManifest {
+            schema: crate::updater::UPDATE_MANIFEST_SCHEMA.to_string(),
+            version: "0.1.5".to_string(),
+            released_at: "2026-12-22T09:00:00Z".to_string(),
+            zip_url: "https://rallystudiomaker.com/downloads/RSM_StageManager_v0.1.5_win64.zip"
+                .to_string(),
+            zip_sha256: "a".repeat(64),
+            zip_bytes: Some(5_000_000),
+            notes: vec![
+                "In-app 1-click auto-updater".to_string(),
+                "SHA-256 verified staging".to_string(),
+            ],
+        });
+
+        // Renders cleanly at standard and compact viewports
+        for (w, h) in [(1200.0_f32, 760.0_f32), (1024.0_f32, 640.0_f32), (860.0_f32, 580.0_f32)] {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| app.render_ui(ctx));
+        }
+
+        // Error fallback state (e.g. read-only install directory) renders cleanly too
+        app.state.manager_update_error = Some(
+            "Folder 'C:\\Program Files\\RSM' is not writable. Open the Download page to update manually."
+                .to_string(),
+        );
+        run_frame(&ctx, &mut app);
+
+        // Dismissing hides the banner when no active error remains
+        app.state.manager_update_dismissed = true;
+        app.state.manager_update_error = None;
+        run_frame(&ctx, &mut app);
     }
 
     #[test]
