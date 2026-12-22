@@ -1,14 +1,18 @@
 //! In-app self-updater for RSM Stage Manager (v0.1.4+).
 //!
 //! - Zero extra Cargo crates: reuses `rsm-core` WinHTTP helpers (`https_get_bytes`,
-//!   `https_download_to_file`), `sha2`, `hex`, `zip`, `serde`, and `serde_json`.
-//! - Strict URL allowlist: production requires `https://rallystudiomaker.com/...`.
-//!   Loopback `http://127.0.0.1:<port>/...` and `http://localhost:<port>/...` are permitted
-//!   **only** when `RSM_MANAGER_UPDATE_URL` is explicitly set (for offline/loopback tests).
-//! - Cryptographic integrity: verifies exact SHA-256 (and `zip_bytes` when declared) before
-//!   extracting, enforces strict zip-slip + symlink + zip-bomb checks into
-//!   `<exe_dir>\.rsm_update_staging\`, verifies PE `MZ` headers, and hands off to a tiny
-//!   detached Windows `.cmd` helper with `.old` backup + rollback on failure.
+//!   `https_download_to_file`), `rsm_core::signing::verify_signature_bytes`,
+//!   `rsm_core::fixed_block::trusted_pubkeys`, `sha2`, `hex`, `zip`, `serde`, and `serde_json`.
+//! - Strict URL allowlist: production requires `https://rallystudiomaker.com/...` (and WinHTTP
+//!   forbids redirects via `WINHTTP_OPTION_REDIRECT_POLICY_NEVER`). Loopback
+//!   `http://127.0.0.1:<port>/...` and `http://localhost:<port>/...` are permitted **only** when
+//!   `RSM_MANAGER_UPDATE_URL` is explicitly set to a loopback URL (for offline/loopback tests).
+//! - Cryptographic integrity: verifies detached Ed25519 `manager-latest.json.sig` against
+//!   `fixed_block::trusted_pubkeys()`, then verifies exact constant-time SHA-256 (and `zip_bytes`
+//!   when declared) before extracting, enforces strict zip-slip + symlink + zip-bomb checks into
+//!   `<exe_dir>\.rsm_update_staging\`, verifies PE `MZ` headers, and hands off to a static
+//!   UTF-8-safe Windows `.cmd` helper receiving paths via environment variables (no raw path
+//!   interpolation) with `.old` backup + rollback on failure.
 //! - Leaves `%APPDATA%\RSM_StageManager\` (installed stages, settings, verify cache) untouched.
 
 use std::fs;
@@ -17,6 +21,8 @@ use std::net::TcpStream;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
+use rsm_core::fixed_block;
+use rsm_core::signing::{verify_signature_bytes, SignatureStatus, MAX_SIGNATURE_BYTES};
 use rsm_core::trust_catalog::{https_download_to_file, https_get_bytes};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -200,6 +206,35 @@ pub fn validate_update_url(raw: &str, allow_loopback: bool) -> Result<ValidatedU
     Err(format!("unsupported URL scheme in '{raw}'"))
 }
 
+/// True only if `url` explicitly starts with `http://127.0.0.1:` or `http://localhost:` (case-insensitive `localhost`).
+fn is_explicit_loopback_override(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    rest.starts_with("127.0.0.1:")
+        || rest
+            .get(..10)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("localhost:"))
+}
+
+/// Pure resolver helper: gates `allow_loopback` strictly on `override_val` starting with
+/// `http://127.0.0.1:` or `http://localhost:` (not just any non-empty env value).
+pub fn resolve_manifest_url_from_override(override_val: Option<&str>) -> (String, bool) {
+    if let Some(trimmed) = override_val.map(str::trim).filter(|s| !s.is_empty()) {
+        let allow_loopback = is_explicit_loopback_override(trimmed);
+        return (trimmed.to_string(), allow_loopback);
+    }
+    (DEFAULT_UPDATE_MANIFEST_URL.to_string(), false)
+}
+
+/// Resolve the active update manifest URL and whether loopback HTTP is permitted.
+/// Loopback HTTP is enabled **only** when `RSM_MANAGER_UPDATE_URL` starts with
+/// `http://127.0.0.1:` or `http://localhost:`.
+pub fn resolve_manifest_url() -> (String, bool) {
+    let custom = std::env::var(UPDATE_URL_ENV).ok();
+    resolve_manifest_url_from_override(custom.as_deref())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateManifest {
     pub schema: String,
@@ -215,6 +250,20 @@ pub struct UpdateManifest {
 
 fn is_valid_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Constant-time bytewise comparison for two lowercase hex strings.
+fn constant_time_eq_hex(a_lower: &str, b_lower: &str) -> bool {
+    let a = a_lower.as_bytes();
+    let b = b_lower.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 pub fn parse_manifest_bytes(bytes: &[u8], allow_loopback: bool) -> Result<UpdateManifest, String> {
@@ -255,23 +304,50 @@ pub fn parse_manifest_bytes(bytes: &[u8], allow_loopback: bool) -> Result<Update
     Ok(manifest)
 }
 
+/// Verify detached Ed25519 signature bytes (`manager-latest.json.sig`) against exact raw
+/// `manager-latest.json` bytes and `trusted_pubkeys_hex`, then parse and validate the manifest.
+/// Strictly requires `SignatureStatus::OfficialVerified` (untrusted keys are rejected).
+pub fn verify_signed_manifest_bytes(
+    manifest_bytes: &[u8],
+    sig_bytes: &[u8],
+    trusted_pubkeys_hex: &[&str],
+    allow_loopback: bool,
+) -> Result<UpdateManifest, String> {
+    if manifest_bytes.is_empty() || manifest_bytes.len() > MAX_MANIFEST_BYTES {
+        return Err(format!(
+            "update manifest size {} bytes is out of range (1..={MAX_MANIFEST_BYTES})",
+            manifest_bytes.len()
+        ));
+    }
+    if sig_bytes.is_empty() || sig_bytes.len() as u64 > MAX_SIGNATURE_BYTES {
+        return Err(format!(
+            "update manifest signature size {} bytes is out of range (1..={MAX_SIGNATURE_BYTES})",
+            sig_bytes.len()
+        ));
+    }
+    let status = verify_signature_bytes(manifest_bytes, sig_bytes, trusted_pubkeys_hex)
+        .map_err(|e| format!("update manifest Ed25519 signature verification failed: {e}"))?;
+    if !matches!(status, SignatureStatus::OfficialVerified { .. }) {
+        return Err(
+            "update manifest signature is not signed by an official Rally Studio Maker public key"
+                .to_string(),
+        );
+    }
+    parse_manifest_bytes(manifest_bytes, allow_loopback)
+}
+
+fn derive_manifest_sig_url(manifest_url: &str) -> Result<String, String> {
+    if manifest_url.contains('?') {
+        return Err("update manifest URL must not contain a query string".to_string());
+    }
+    Ok(format!("{manifest_url}.sig"))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateCheckOutcome {
     UpdateAvailable(UpdateManifest),
     UpToDate { current: String, latest: String },
     Failed(String),
-}
-
-/// Resolve the active update manifest URL and whether loopback HTTP is permitted.
-/// Loopback HTTP is enabled **only** when `RSM_MANAGER_UPDATE_URL` is explicitly set.
-pub fn resolve_manifest_url() -> (String, bool) {
-    if let Ok(custom) = std::env::var(UPDATE_URL_ENV) {
-        let trimmed = custom.trim();
-        if !trimmed.is_empty() {
-            return (trimmed.to_string(), true);
-        }
-    }
-    (DEFAULT_UPDATE_MANIFEST_URL.to_string(), false)
 }
 
 fn read_http_headers(stream: &mut TcpStream) -> Result<(u16, Vec<u8>), String> {
@@ -428,29 +504,60 @@ fn download_url_to_file(
 }
 
 /// Check for a newer RSM Stage Manager release using the active manifest URL (or
-/// `RSM_MANAGER_UPDATE_URL` override) against `env!("CARGO_PKG_VERSION")`.
+/// `RSM_MANAGER_UPDATE_URL` override) against `env!("CARGO_PKG_VERSION")`,
+/// verifying detached `<manifest_url>.sig` against `fixed_block::trusted_pubkeys()`.
 pub fn check_for_update() -> UpdateCheckOutcome {
     let (url, allow_loopback) = resolve_manifest_url();
-    check_for_update_from_url(&url, allow_loopback, env!("CARGO_PKG_VERSION"))
+    check_for_update_from_url_with_keys(
+        &url,
+        allow_loopback,
+        env!("CARGO_PKG_VERSION"),
+        fixed_block::trusted_pubkeys(),
+    )
 }
 
-pub fn check_for_update_from_url(
+pub fn check_for_update_from_url_with_keys(
     manifest_url: &str,
     allow_loopback: bool,
     current_version: &str,
+    trusted_pubkeys_hex: &[&str],
 ) -> UpdateCheckOutcome {
-    let validated = match validate_update_url(manifest_url, allow_loopback) {
+    let validated_manifest = match validate_update_url(manifest_url, allow_loopback) {
         Ok(v) => v,
         Err(e) => return UpdateCheckOutcome::Failed(e),
     };
-    let bytes = match fetch_url_bytes(&validated, MAX_MANIFEST_BYTES) {
+    let sig_url = match derive_manifest_sig_url(manifest_url) {
+        Ok(u) => u,
+        Err(e) => return UpdateCheckOutcome::Failed(e),
+    };
+    let validated_sig = match validate_update_url(&sig_url, allow_loopback) {
+        Ok(v) => v,
+        Err(e) => return UpdateCheckOutcome::Failed(e),
+    };
+
+    let manifest_bytes = match fetch_url_bytes(&validated_manifest, MAX_MANIFEST_BYTES) {
         Ok(b) => b,
         Err(e) => return UpdateCheckOutcome::Failed(e),
     };
-    let manifest = match parse_manifest_bytes(&bytes, allow_loopback) {
+    let sig_bytes = match fetch_url_bytes(&validated_sig, MAX_SIGNATURE_BYTES as usize) {
+        Ok(b) => b,
+        Err(e) => {
+            return UpdateCheckOutcome::Failed(format!(
+                "failed to fetch detached update signature (.sig): {e}"
+            ))
+        }
+    };
+
+    let manifest = match verify_signed_manifest_bytes(
+        &manifest_bytes,
+        &sig_bytes,
+        trusted_pubkeys_hex,
+        allow_loopback,
+    ) {
         Ok(m) => m,
         Err(e) => return UpdateCheckOutcome::Failed(e),
     };
+
     match is_newer_version(&manifest.version, current_version) {
         Ok(true) => UpdateCheckOutcome::UpdateAvailable(manifest),
         Ok(false) => UpdateCheckOutcome::UpToDate {
@@ -758,14 +865,34 @@ pub fn extract_update_zip_safely(
     Ok((staged_mgr, staged_pkr))
 }
 
-/// Download `manifest.zip_url`, verify exact SHA-256 (and `zip_bytes` if set), extract safely
-/// into `<exe_dir>\.rsm_update_staging\`, and verify staged PE `MZ` headers.
-/// On ANY error or hash mismatch, deletes temp files & staging directory cleanly.
+/// Validate a path passed via `Command::env(...)` into the Windows swap `.cmd` script.
+/// Unicode characters are fully allowed (passed as UTF-16LE env vars + `chcp 65001`);
+/// batch metacharacters and control characters are rejected.
+fn validate_cmd_safe_path(path: &Path) -> Result<String, String> {
+    let s = path.to_string_lossy();
+    if s.is_empty() {
+        return Err("update helper path is empty".to_string());
+    }
+    for bad in ['\r', '\n', '"', '%', '!', '&', '|', '<', '>', '^', '\0'] {
+        if s.contains(bad) {
+            return Err(format!(
+                "Install path '{}' contains unsupported character '{bad}' for automatic swap. Please update from the Download page.",
+                s
+            ));
+        }
+    }
+    Ok(s.into_owned())
+}
+
+/// Download `manifest.zip_url`, verify exact constant-time SHA-256 (and `zip_bytes` if set),
+/// extract safely into `<exe_dir>\.rsm_update_staging\`, and verify staged PE `MZ` headers.
+/// Validates `exe_dir` upfront before any network download and deletes temp/staging on ANY error.
 pub fn download_and_stage_update(
     manifest: &UpdateManifest,
     exe_dir: &Path,
     allow_loopback: bool,
 ) -> Result<StagedUpdate, String> {
+    validate_cmd_safe_path(exe_dir)?;
     check_dir_writable(exe_dir)?;
 
     let expected_sha = manifest.zip_sha256.trim().to_ascii_lowercase();
@@ -784,7 +911,7 @@ pub fn download_and_stage_update(
 
     let zip_part = staging_dir.join("update_download.zip.part");
     let download_res = download_url_to_file(&validated_url, &zip_part, MAX_UPDATE_ZIP_BYTES);
-    let (written_bytes, actual_sha) = match download_res {
+    let (written_bytes, actual_sha_raw) = match download_res {
         Ok(ok) => ok,
         Err(e) => {
             let _ = fs::remove_file(&zip_part);
@@ -792,6 +919,7 @@ pub fn download_and_stage_update(
             return Err(e);
         }
     };
+    let actual_sha = actual_sha_raw.to_ascii_lowercase();
 
     if let Some(expected_bytes) = manifest.zip_bytes {
         if written_bytes != expected_bytes {
@@ -803,7 +931,7 @@ pub fn download_and_stage_update(
         }
     }
 
-    if !actual_sha.eq_ignore_ascii_case(&expected_sha) {
+    if !constant_time_eq_hex(&actual_sha, &expected_sha) {
         let _ = fs::remove_file(&zip_part);
         let _ = fs::remove_dir_all(&staging_dir);
         return Err(format!(
@@ -830,30 +958,89 @@ pub fn download_and_stage_update(
     })
 }
 
-fn validate_cmd_safe_path(path: &Path) -> Result<String, String> {
-    let s = path.to_string_lossy();
-    if s.is_empty() {
-        return Err("update helper path is empty".to_string());
-    }
-    for bad in ['\r', '\n', '"', '%', '!', '&', '|', '<', '>', '^', '\0'] {
-        if s.contains(bad) {
-            return Err(format!(
-                "Install path '{}' contains unsupported character '{bad}' for automatic swap. Please update from the Download page.",
-                s
-            ));
-        }
-    }
-    Ok(s.into_owned())
-}
+/// Static UTF-8 Windows batch script for swapping `rsm-manager.exe` (+ optional `rsm-packer.exe`).
+/// Receives all paths strictly through `RSM_UPD_*` environment variables (never raw-interpolated
+/// into `.cmd` text) so Unicode folder names work cleanly and batch injection is impossible.
+const UPDATE_SWAP_SCRIPT_BODY: &str = "\
+@echo off\r\n\
+chcp 65001 >nul\r\n\
+setlocal\r\n\
+set \"CUR_MGR=%RSM_UPD_EXE_DIR%\\rsm-manager.exe\"\r\n\
+set \"OLD_MGR=%RSM_UPD_EXE_DIR%\\rsm-manager.exe.old\"\r\n\
+set \"CUR_PKR=%RSM_UPD_EXE_DIR%\\rsm-packer.exe\"\r\n\
+set \"OLD_PKR=%RSM_UPD_EXE_DIR%\\rsm-packer.exe.old\"\r\n\
+\r\n\
+set /a TRIES=0\r\n\
+:wait_loop\r\n\
+tasklist /FI \"PID eq %RSM_UPD_PID%\" /FO CSV /NH 2>nul | findstr /C:\"\\\"%RSM_UPD_PID%\\\"\" >nul\r\n\
+if not errorlevel 1 (\r\n\
+    set /a TRIES+=1\r\n\
+    if %TRIES% GEQ 30 goto wait_timeout\r\n\
+    ping -n 2 127.0.0.1 >nul\r\n\
+    goto wait_loop\r\n\
+)\r\n\
+\r\n\
+if exist \"%OLD_MGR%\" del /f /q \"%OLD_MGR%\" >nul 2>&1\r\n\
+if exist \"%OLD_PKR%\" del /f /q \"%OLD_PKR%\" >nul 2>&1\r\n\
+\r\n\
+set /a SWAP_TRIES=0\r\n\
+:swap_mgr\r\n\
+if exist \"%CUR_MGR%\" (\r\n\
+    move /y \"%CUR_MGR%\" \"%OLD_MGR%\" >nul 2>&1\r\n\
+    if errorlevel 1 (\r\n\
+        set /a SWAP_TRIES+=1\r\n\
+        if %SWAP_TRIES% LSS 5 (\r\n\
+            ping -n 2 127.0.0.1 >nul\r\n\
+            goto swap_mgr\r\n\
+        )\r\n\
+        goto rollback_mgr\r\n\
+    )\r\n\
+)\r\n\
+copy /y \"%RSM_UPD_NEW_MGR%\" \"%CUR_MGR%\" >nul 2>&1\r\n\
+if errorlevel 1 goto rollback_mgr\r\n\
+\r\n\
+if not \"%RSM_UPD_NEW_PKR%\"==\"\" (\r\n\
+    if exist \"%RSM_UPD_NEW_PKR%\" (\r\n\
+        if exist \"%CUR_PKR%\" (\r\n\
+            move /y \"%CUR_PKR%\" \"%OLD_PKR%\" >nul 2>&1\r\n\
+            if errorlevel 1 goto rollback_all\r\n\
+        )\r\n\
+        copy /y \"%RSM_UPD_NEW_PKR%\" \"%CUR_PKR%\" >nul 2>&1\r\n\
+        if errorlevel 1 goto rollback_all\r\n\
+    )\r\n\
+)\r\n\
+\r\n\
+if exist \"%OLD_MGR%\" del /f /q \"%OLD_MGR%\" >nul 2>&1\r\n\
+if exist \"%OLD_PKR%\" del /f /q \"%OLD_PKR%\" >nul 2>&1\r\n\
+if exist \"%RSM_UPD_STAGING_DIR%\" rmdir /s /q \"%RSM_UPD_STAGING_DIR%\" >nul 2>&1\r\n\
+start \"\" /D \"%RSM_UPD_EXE_DIR%\" \"%CUR_MGR%\"\r\n\
+goto self_delete\r\n\
+\r\n\
+:rollback_all\r\n\
+if exist \"%OLD_PKR%\" (\r\n\
+    if exist \"%CUR_PKR%\" del /f /q \"%CUR_PKR%\" >nul 2>&1\r\n\
+    move /y \"%OLD_PKR%\" \"%CUR_PKR%\" >nul 2>&1\r\n\
+)\r\n\
+:rollback_mgr\r\n\
+if exist \"%OLD_MGR%\" (\r\n\
+    if exist \"%CUR_MGR%\" del /f /q \"%CUR_MGR%\" >nul 2>&1\r\n\
+    move /y \"%OLD_MGR%\" \"%CUR_MGR%\" >nul 2>&1\r\n\
+)\r\n\
+if exist \"%RSM_UPD_STAGING_DIR%\" rmdir /s /q \"%RSM_UPD_STAGING_DIR%\" >nul 2>&1\r\n\
+if exist \"%CUR_MGR%\" start \"\" /D \"%RSM_UPD_EXE_DIR%\" \"%CUR_MGR%\"\r\n\
+goto self_delete\r\n\
+\r\n\
+:wait_timeout\r\n\
+if exist \"%RSM_UPD_STAGING_DIR%\" rmdir /s /q \"%RSM_UPD_STAGING_DIR%\" >nul 2>&1\r\n\
+\r\n\
+:self_delete\r\n\
+(goto) 2>nul & del /f /q \"%~f0\"\r\n";
 
-/// Generate the detached Windows `.cmd` helper script that waits for `current_pid` exit,
-/// safely swaps `rsm-manager.exe` (and optional `rsm-packer.exe`) with `.old` backup + rollback,
-/// cleans staging, relaunches `rsm-manager.exe`, and deletes itself.
-pub fn write_update_swap_script(
+/// Validate and build the `RSM_UPD_*` environment variables passed to the swap `.cmd` helper.
+pub fn build_swap_command_env(
     staged: &StagedUpdate,
     current_pid: u32,
-    temp_dir: &Path,
-) -> Result<PathBuf, String> {
+) -> Result<Vec<(&'static str, String)>, String> {
     let exe_dir_s = validate_cmd_safe_path(&staged.exe_dir)?;
     let staging_s = validate_cmd_safe_path(&staged.staging_dir)?;
     let new_mgr_s = validate_cmd_safe_path(&staged.staged_manager_exe)?;
@@ -861,110 +1048,84 @@ pub fn write_update_swap_script(
         Some(p) => validate_cmd_safe_path(p)?,
         None => String::new(),
     };
-
-    fs::create_dir_all(temp_dir)
-        .map_err(|e| format!("failed to access temp folder for swap helper: {e}"))?;
-    let script_path = temp_dir.join(format!("rsm_stage_manager_update_{current_pid}.cmd"));
-
-    let script = format!(
-        "@echo off\r\n\
-         setlocal\r\n\
-         set \"PID={current_pid}\"\r\n\
-         set \"EXE_DIR={exe_dir_s}\"\r\n\
-         set \"STAGING_DIR={staging_s}\"\r\n\
-         set \"NEW_MGR={new_mgr_s}\"\r\n\
-         set \"NEW_PKR={new_pkr_s}\"\r\n\
-         set \"CUR_MGR=%EXE_DIR%\\rsm-manager.exe\"\r\n\
-         set \"OLD_MGR=%EXE_DIR%\\rsm-manager.exe.old\"\r\n\
-         set \"CUR_PKR=%EXE_DIR%\\rsm-packer.exe\"\r\n\
-         set \"OLD_PKR=%EXE_DIR%\\rsm-packer.exe.old\"\r\n\
-         \r\n\
-         set /a TRIES=0\r\n\
-         :wait_loop\r\n\
-         tasklist /FI \"PID eq %PID%\" 2>nul | findstr /R /C:\" %PID% \" >nul\r\n\
-         if not errorlevel 1 (\r\n\
-             set /a TRIES+=1\r\n\
-             if %TRIES% GEQ 60 goto abort_cleanup\r\n\
-             ping -n 1 -w 500 127.0.0.1 >nul\r\n\
-             goto wait_loop\r\n\
-         )\r\n\
-         \r\n\
-         if exist \"%OLD_MGR%\" del /f /q \"%OLD_MGR%\" >nul 2>&1\r\n\
-         if exist \"%OLD_PKR%\" del /f /q \"%OLD_PKR%\" >nul 2>&1\r\n\
-         \r\n\
-         set /a SWAP_TRIES=0\r\n\
-         :swap_mgr\r\n\
-         if exist \"%CUR_MGR%\" (\r\n\
-             move /y \"%CUR_MGR%\" \"%OLD_MGR%\" >nul 2>&1\r\n\
-             if errorlevel 1 (\r\n\
-                 set /a SWAP_TRIES+=1\r\n\
-                 if %SWAP_TRIES% LSS 10 (\r\n\
-                     ping -n 1 -w 300 127.0.0.1 >nul\r\n\
-                     goto swap_mgr\r\n\
-                 )\r\n\
-                 goto rollback_mgr\r\n\
-             )\r\n\
-         )\r\n\
-         copy /y \"%NEW_MGR%\" \"%CUR_MGR%\" >nul 2>&1\r\n\
-         if errorlevel 1 goto rollback_mgr\r\n\
-         \r\n\
-         if not \"%NEW_PKR%\"==\"\" (\r\n\
-             if exist \"%NEW_PKR%\" (\r\n\
-                 if exist \"%CUR_PKR%\" (\r\n\
-                     move /y \"%CUR_PKR%\" \"%OLD_PKR%\" >nul 2>&1\r\n\
-                     if errorlevel 1 goto rollback_all\r\n\
-                 )\r\n\
-                 copy /y \"%NEW_PKR%\" \"%CUR_PKR%\" >nul 2>&1\r\n\
-                 if errorlevel 1 goto rollback_all\r\n\
-             )\r\n\
-         )\r\n\
-         \r\n\
-         if exist \"%OLD_MGR%\" del /f /q \"%OLD_MGR%\" >nul 2>&1\r\n\
-         if exist \"%OLD_PKR%\" del /f /q \"%OLD_PKR%\" >nul 2>&1\r\n\
-         if exist \"%STAGING_DIR%\" rmdir /s /q \"%STAGING_DIR%\" >nul 2>&1\r\n\
-         start \"\" \"%CUR_MGR%\"\r\n\
-         goto self_delete\r\n\
-         \r\n\
-         :rollback_all\r\n\
-         if exist \"%OLD_PKR%\" (\r\n\
-             if exist \"%CUR_PKR%\" del /f /q \"%CUR_PKR%\" >nul 2>&1\r\n\
-             move /y \"%OLD_PKR%\" \"%CUR_PKR%\" >nul 2>&1\r\n\
-         )\r\n\
-         :rollback_mgr\r\n\
-         if exist \"%OLD_MGR%\" (\r\n\
-             if exist \"%CUR_MGR%\" del /f /q \"%CUR_MGR%\" >nul 2>&1\r\n\
-             move /y \"%OLD_MGR%\" \"%CUR_MGR%\" >nul 2>&1\r\n\
-         )\r\n\
-         :abort_cleanup\r\n\
-         if exist \"%STAGING_DIR%\" rmdir /s /q \"%STAGING_DIR%\" >nul 2>&1\r\n\
-         if exist \"%CUR_MGR%\" start \"\" \"%CUR_MGR%\"\r\n\
-         \r\n\
-         :self_delete\r\n\
-         (goto) 2>nul & del /f /q \"%~f0\"\r\n"
-    );
-
-    fs::write(&script_path, script.as_bytes())
-        .map_err(|e| format!("failed to write update swap helper script: {e}"))?;
-    Ok(script_path)
+    Ok(vec![
+        ("RSM_UPD_PID", current_pid.to_string()),
+        ("RSM_UPD_EXE_DIR", exe_dir_s),
+        ("RSM_UPD_STAGING_DIR", staging_s),
+        ("RSM_UPD_NEW_MGR", new_mgr_s),
+        ("RSM_UPD_NEW_PKR", new_pkr_s),
+    ])
 }
 
-/// Spawn the detached Windows `.cmd` swap helper in `%TEMP%` with zero visible console window.
+/// Choose a safe directory for the temporary `.cmd` helper (preferring `preferred_temp_dir` if
+/// ASCII + batch-safe, falling back to `fallback_exe_dir` if needed).
+fn pick_safe_script_dir(preferred_temp_dir: &Path, fallback_exe_dir: &Path) -> Result<PathBuf, String> {
+    let is_ascii_cmd_safe = |p: &Path| -> bool {
+        validate_cmd_safe_path(p)
+            .map(|s| s.is_ascii())
+            .unwrap_or(false)
+    };
+    if is_ascii_cmd_safe(preferred_temp_dir) {
+        return Ok(preferred_temp_dir.to_path_buf());
+    }
+    if is_ascii_cmd_safe(fallback_exe_dir) {
+        return Ok(fallback_exe_dir.to_path_buf());
+    }
+    // Non-ASCII but batch-safe temp dir still works via CreateProcessW + chcp 65001
+    if validate_cmd_safe_path(preferred_temp_dir).is_ok() {
+        return Ok(preferred_temp_dir.to_path_buf());
+    }
+    if validate_cmd_safe_path(fallback_exe_dir).is_ok() {
+        return Ok(fallback_exe_dir.to_path_buf());
+    }
+    Err(
+        "Neither %TEMP% nor the install folder is safe for automatic script execution. Please update manually from the Download page."
+            .to_string(),
+    )
+}
+
+/// Write the static UTF-8 `.cmd` swap helper script and return `(script_path, env_vars)`.
+pub fn write_update_swap_script(
+    staged: &StagedUpdate,
+    current_pid: u32,
+    preferred_temp_dir: &Path,
+) -> Result<(PathBuf, Vec<(&'static str, String)>), String> {
+    let env_vars = build_swap_command_env(staged, current_pid)?;
+    let script_dir = pick_safe_script_dir(preferred_temp_dir, &staged.exe_dir)?;
+    fs::create_dir_all(&script_dir)
+        .map_err(|e| format!("failed to access temp folder for swap helper: {e}"))?;
+    let script_path = script_dir.join(format!("rsm_stage_manager_update_{current_pid}.cmd"));
+    validate_cmd_safe_path(&script_path)?;
+
+    fs::write(&script_path, UPDATE_SWAP_SCRIPT_BODY.as_bytes())
+        .map_err(|e| format!("failed to write update swap helper script: {e}"))?;
+    Ok((script_path, env_vars))
+}
+
+/// Spawn the hidden Windows `.cmd` swap helper passing all paths via environment variables.
 pub fn launch_update_swap_helper(staged: &StagedUpdate) -> Result<PathBuf, String> {
     let temp_dir = std::env::temp_dir();
-    let script_path = write_update_swap_script(staged, std::process::id(), &temp_dir)?;
+    let (script_path, env_vars) = write_update_swap_script(staged, std::process::id(), &temp_dir)?;
 
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-        std::process::Command::new("cmd.exe")
-            .arg("/C")
+        let mut cmd = std::process::Command::new("cmd.exe");
+        cmd.arg("/C")
             .arg(&script_path)
-            .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW)
-            .spawn()
+            .creation_flags(CREATE_NO_WINDOW);
+        for (k, v) in env_vars {
+            cmd.env(k, v);
+        }
+        cmd.spawn()
             .map_err(|e| format!("failed to launch update swap helper: {e}"))?;
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = env_vars;
     }
 
     Ok(script_path)
@@ -973,6 +1134,7 @@ pub fn launch_update_swap_helper(staged: &StagedUpdate) -> Result<PathBuf, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rsm_core::signing::{generate_keypair_to_dir, sign_manifest_bytes};
     use std::collections::HashMap;
     use std::net::TcpListener;
     use std::sync::Arc;
@@ -999,8 +1161,13 @@ mod tests {
         cursor.into_inner()
     }
 
+    enum MockResp {
+        Ok(Vec<u8>),
+        Redirect(String),
+    }
+
     fn spawn_loopback_server(
-        routes: HashMap<String, Vec<u8>>,
+        routes: HashMap<String, MockResp>,
         max_requests: usize,
     ) -> (u16, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1020,17 +1187,26 @@ mod tests {
                     .next()
                     .and_then(|l| l.split_whitespace().nth(1))
                     .unwrap_or("/");
-                if let Some(body) = routes.get(req_path) {
-                    let hdr = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = stream.write_all(hdr.as_bytes());
-                    let _ = stream.write_all(body);
-                } else {
-                    let _ = stream.write_all(
-                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    );
+                match routes.get(req_path) {
+                    Some(MockResp::Ok(body)) => {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(body);
+                    }
+                    Some(MockResp::Redirect(loc)) => {
+                        let hdr = format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                    }
+                    None => {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
                 }
             }
         });
@@ -1077,7 +1253,7 @@ mod tests {
     }
 
     #[test]
-    fn url_allowlist_enforces_production_https_and_gated_loopback() {
+    fn url_allowlist_and_loopback_override_gating() {
         // Valid production HTTPS URLs
         assert_eq!(
             validate_update_url(DEFAULT_UPDATE_MANIFEST_URL, false).unwrap(),
@@ -1091,6 +1267,33 @@ mod tests {
             false
         )
         .is_ok());
+
+        // Strict gating of allow_loopback in resolve_manifest_url_from_override
+        assert_eq!(
+            resolve_manifest_url_from_override(None),
+            (DEFAULT_UPDATE_MANIFEST_URL.to_string(), false)
+        );
+        assert_eq!(
+            resolve_manifest_url_from_override(Some(
+                "https://rallystudiomaker.com/updates/manager-latest.json"
+            )),
+            (
+                "https://rallystudiomaker.com/updates/manager-latest.json".to_string(),
+                false
+            )
+        );
+        assert_eq!(
+            resolve_manifest_url_from_override(Some("http://127.0.0.1:18080/m.json")),
+            ("http://127.0.0.1:18080/m.json".to_string(), true)
+        );
+        assert_eq!(
+            resolve_manifest_url_from_override(Some("http://LOCALHOST:18080/m.json")),
+            ("http://LOCALHOST:18080/m.json".to_string(), true)
+        );
+        assert_eq!(
+            resolve_manifest_url_from_override(Some("http://evil.com:8080/m.json")),
+            ("http://evil.com:8080/m.json".to_string(), false)
+        );
 
         // Production rejections
         for bad in [
@@ -1150,6 +1353,58 @@ mod tests {
     }
 
     #[test]
+    fn ed25519_detached_signature_accepts_valid_and_rejects_bad_untrusted_or_missing() {
+        let tmp = TempDir::new().unwrap();
+        let (priv_path, _pub_path, pub_hex) = generate_keypair_to_dir(&tmp.path().join("trusted")).unwrap();
+        let (untrusted_priv_path, _, _) = generate_keypair_to_dir(&tmp.path().join("other")).unwrap();
+
+        let priv_hex = fs::read_to_string(&priv_path).unwrap();
+        let untrusted_priv_hex = fs::read_to_string(&untrusted_priv_path).unwrap();
+
+        let manifest = UpdateManifest {
+            schema: UPDATE_MANIFEST_SCHEMA.to_string(),
+            version: "0.1.5".to_string(),
+            released_at: "2026-12-22T09:00:00Z".to_string(),
+            zip_url: "https://rallystudiomaker.com/downloads/RSM_StageManager_v0.1.5_win64.zip"
+                .to_string(),
+            zip_sha256: "a".repeat(64),
+            zip_bytes: Some(5_000_000),
+            notes: vec!["Signed update".to_string()],
+        };
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest).unwrap();
+        let trusted_keys = [pub_hex.as_str()];
+
+        // 1. Valid signature from trusted key -> accepted
+        let sig_file = sign_manifest_bytes(&manifest_bytes, &priv_hex, "Rally Studio Maker").unwrap();
+        let sig_bytes = serde_json::to_vec_pretty(&sig_file).unwrap();
+        let verified =
+            verify_signed_manifest_bytes(&manifest_bytes, &sig_bytes, &trusted_keys, false).unwrap();
+        assert_eq!(verified.version, "0.1.5");
+
+        // 2. Tampered manifest byte -> rejected
+        let mut tampered_manifest = manifest_bytes.clone();
+        tampered_manifest.push(b' ');
+        assert!(verify_signed_manifest_bytes(&tampered_manifest, &sig_bytes, &trusted_keys, false)
+            .is_err());
+
+        // 3. Corrupted signature JSON -> rejected
+        assert!(verify_signed_manifest_bytes(&manifest_bytes, b"{bad json", &trusted_keys, false)
+            .is_err());
+
+        // 4. Empty signature -> rejected
+        assert!(verify_signed_manifest_bytes(&manifest_bytes, b"", &trusted_keys, false).is_err());
+
+        // 5. Valid Ed25519 signature from UNTRUSTED foreign keypair -> rejected
+        let untrusted_sig =
+            sign_manifest_bytes(&manifest_bytes, &untrusted_priv_hex, "Someone Else").unwrap();
+        let untrusted_sig_bytes = serde_json::to_vec_pretty(&untrusted_sig).unwrap();
+        let err =
+            verify_signed_manifest_bytes(&manifest_bytes, &untrusted_sig_bytes, &trusted_keys, false)
+                .unwrap_err();
+        assert!(err.contains("official"), "{err}");
+    }
+
+    #[test]
     fn zip_slip_and_bad_archives_are_rejected_cleanly() {
         let tmp = TempDir::new().unwrap();
 
@@ -1196,8 +1451,66 @@ mod tests {
     }
 
     #[test]
-    fn loopback_e2e_manifest_download_sha256_mismatch_and_staging_verification() {
+    fn unicode_paths_produce_clean_env_based_swap_script_without_raw_interpolation() {
         let tmp = TempDir::new().unwrap();
+        let unicode_exe_dir = tmp.path().join("Jeux_Été_Café_日本語");
+        let staging_dir = unicode_exe_dir.join(STAGING_DIR_NAME);
+        let staged_mgr = staging_dir.join("ACR_Stage_Manager_v0.1.5").join("rsm-manager.exe");
+        let staged_pkr = staging_dir.join("ACR_Stage_Manager_v0.1.5").join("rsm-packer.exe");
+        fs::create_dir_all(staged_mgr.parent().unwrap()).unwrap();
+
+        let staged = StagedUpdate {
+            version: "0.1.5".to_string(),
+            exe_dir: unicode_exe_dir.clone(),
+            staging_dir: staging_dir.clone(),
+            staged_manager_exe: staged_mgr.clone(),
+            staged_packer_exe: Some(staged_pkr.clone()),
+        };
+
+        let (script_path, env_vars) = write_update_swap_script(&staged, 42424, tmp.path()).unwrap();
+        let script_text = fs::read_to_string(&script_path).unwrap();
+
+        // Must set UTF-8 codepage, use real ping sleep, locale-independent CSV tasklist, /D relaunch,
+        // and separate wait_timeout (no duplicate relaunch on timeout).
+        assert!(script_text.contains("chcp 65001 >nul"));
+        assert!(script_text.contains("ping -n 2 127.0.0.1 >nul"));
+        assert!(!script_text.contains("ping -n 1"));
+        assert!(script_text.contains("tasklist /FI \"PID eq %RSM_UPD_PID%\" /FO CSV /NH"));
+        assert!(script_text.contains("start \"\" /D \"%RSM_UPD_EXE_DIR%\" \"%CUR_MGR%\""));
+        assert!(script_text.contains(":wait_timeout"));
+        assert!(script_text.contains(":rollback_all"));
+        assert!(script_text.contains(":rollback_mgr"));
+
+        // Raw Unicode paths must NOT be interpolated into the .cmd text; they live in env vars!
+        assert!(!script_text.contains("Jeux_Été_Café_日本語"));
+        assert!(!script_text.contains("42424"));
+
+        let env_map: HashMap<&str, String> = env_vars.into_iter().collect();
+        assert_eq!(env_map.get("RSM_UPD_PID").map(String::as_str), Some("42424"));
+        assert_eq!(
+            env_map.get("RSM_UPD_EXE_DIR").map(String::as_str),
+            Some(unicode_exe_dir.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            env_map.get("RSM_UPD_STAGING_DIR").map(String::as_str),
+            Some(staging_dir.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            env_map.get("RSM_UPD_NEW_MGR").map(String::as_str),
+            Some(staged_mgr.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            env_map.get("RSM_UPD_NEW_PKR").map(String::as_str),
+            Some(staged_pkr.to_string_lossy().as_ref())
+        );
+    }
+
+    #[test]
+    fn loopback_e2e_signed_manifest_redirect_rejection_sha256_and_staging() {
+        let tmp = TempDir::new().unwrap();
+        let (priv_path, _pub_path, pub_hex) = generate_keypair_to_dir(&tmp.path().join("keys")).unwrap();
+        let priv_hex = fs::read_to_string(&priv_path).unwrap();
+        let trusted_keys = [pub_hex.as_str()];
 
         // Build a real DEFLATE-compressed update ZIP matching v0.1.3/v0.1.4 internal layout
         let good_zip = build_zip_bytes(&[
@@ -1224,60 +1537,72 @@ mod tests {
         ]);
         let good_sha = sha256_hex(&good_zip);
         let good_len = good_zip.len() as u64;
-
         let tampered_zip = b"PK\x03\x04TAMPERED_BYTES".to_vec();
 
-        // Start loopback HTTP server serving manifest + good ZIP + tampered ZIP
-        // We need the port first to embed exact zip_url inside the manifest JSON.
+        // Bind listener first so URLs embed the exact live port (zero TOCTOU race)
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
+        let actual_port = listener.local_addr().unwrap().port();
 
         let manifest_good = UpdateManifest {
             schema: UPDATE_MANIFEST_SCHEMA.to_string(),
             version: "0.1.5".to_string(),
             released_at: "2026-12-22T09:00:00Z".to_string(),
-            zip_url: format!("http://127.0.0.1:{port}/dl/RSM_StageManager_v0.1.5_win64.zip"),
+            zip_url: format!("http://127.0.0.1:{actual_port}/dl/RSM_StageManager_v0.1.5_win64.zip"),
             zip_sha256: good_sha.clone(),
             zip_bytes: Some(good_len),
             notes: vec![
                 "In-app 1-click auto-updater".to_string(),
-                "SHA-256 verified staging".to_string(),
+                "Ed25519 + SHA-256 verified staging".to_string(),
             ],
         };
+        let manifest_good_bytes = serde_json::to_vec(&manifest_good).unwrap();
+        let sig_good =
+            sign_manifest_bytes(&manifest_good_bytes, &priv_hex, "Rally Studio Maker").unwrap();
+        let sig_good_bytes = serde_json::to_vec(&sig_good).unwrap();
+
         let manifest_bad_sha = UpdateManifest {
-            zip_url: format!("http://127.0.0.1:{port}/dl/tampered.zip"),
+            zip_url: format!("http://127.0.0.1:{actual_port}/dl/tampered.zip"),
+            zip_bytes: None,
+            ..manifest_good.clone()
+        };
+        let manifest_redirect = UpdateManifest {
+            zip_url: format!("http://127.0.0.1:{actual_port}/dl/redirect.zip"),
             zip_bytes: None,
             ..manifest_good.clone()
         };
 
-        let mut routes = HashMap::new();
+        let mut routes: HashMap<String, MockResp> = HashMap::new();
         routes.insert(
             "/updates/manager-latest.json".to_string(),
-            serde_json::to_vec(&manifest_good).unwrap(),
+            MockResp::Ok(manifest_good_bytes.clone()),
+        );
+        routes.insert(
+            "/updates/manager-latest.json.sig".to_string(),
+            MockResp::Ok(sig_good_bytes),
+        );
+        // Unsigned manifest (missing .sig -> 404)
+        routes.insert(
+            "/updates/unsigned.json".to_string(),
+            MockResp::Ok(manifest_good_bytes),
+        );
+        // Redirecting manifest -> 302 (must NOT be followed!)
+        routes.insert(
+            "/updates/redirect.json".to_string(),
+            MockResp::Redirect("https://evil.example/manifest.json".to_string()),
         );
         routes.insert(
             "/dl/RSM_StageManager_v0.1.5_win64.zip".to_string(),
-            good_zip.clone(),
+            MockResp::Ok(good_zip),
         );
-        routes.insert("/dl/tampered.zip".to_string(), tampered_zip);
-
-        // Bind a fresh listener and patch URLs with the actual bound port (avoids TOCTOU race).
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let actual_port = listener.local_addr().unwrap().port();
-        let mut manifest_good = manifest_good;
-        manifest_good.zip_url =
-            format!("http://127.0.0.1:{actual_port}/dl/RSM_StageManager_v0.1.5_win64.zip");
-        let mut manifest_bad_sha = manifest_bad_sha;
-        manifest_bad_sha.zip_url = format!("http://127.0.0.1:{actual_port}/dl/tampered.zip");
+        routes.insert("/dl/tampered.zip".to_string(), MockResp::Ok(tampered_zip));
         routes.insert(
-            "/updates/manager-latest.json".to_string(),
-            serde_json::to_vec(&manifest_good).unwrap(),
+            "/dl/redirect.zip".to_string(),
+            MockResp::Redirect("https://evil.example/payload.zip".to_string()),
         );
 
         let routes = Arc::new(routes);
         let server_handle = thread::spawn(move || {
-            for _ in 0..4 {
+            for _ in 0..10 {
                 let Ok((mut stream, _)) = listener.accept() else {
                     break;
                 };
@@ -1290,25 +1615,35 @@ mod tests {
                     .next()
                     .and_then(|l| l.split_whitespace().nth(1))
                     .unwrap_or("/");
-                if let Some(body) = routes.get(req_path) {
-                    let hdr = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = stream.write_all(hdr.as_bytes());
-                    let _ = stream.write_all(body);
-                } else {
-                    let _ = stream.write_all(
-                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    );
+                match routes.get(req_path) {
+                    Some(MockResp::Ok(body)) => {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(body);
+                    }
+                    Some(MockResp::Redirect(loc)) => {
+                        let hdr = format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                    }
+                    None => {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
                 }
             }
         });
 
         let manifest_url = format!("http://127.0.0.1:{actual_port}/updates/manager-latest.json");
 
-        // 1. Check detects newer version 0.1.5 > 0.1.4
-        let outcome = check_for_update_from_url(&manifest_url, true, "0.1.4");
+        // 1. Signed manifest detects newer version 0.1.5 > 0.1.4
+        let outcome =
+            check_for_update_from_url_with_keys(&manifest_url, true, "0.1.4", &trusted_keys);
         let detected = match outcome {
             UpdateCheckOutcome::UpdateAvailable(m) => m,
             other => panic!("expected UpdateAvailable, got {other:?}"),
@@ -1316,11 +1651,30 @@ mod tests {
         assert_eq!(detected.version, "0.1.5");
         assert_eq!(detected.notes.len(), 2);
 
-        // 2. Check reports UpToDate when current == remote (0.1.5)
-        let up_to_date = check_for_update_from_url(&manifest_url, true, "0.1.5");
+        // 2. Signed manifest reports UpToDate when current == remote (0.1.5)
+        let up_to_date =
+            check_for_update_from_url_with_keys(&manifest_url, true, "0.1.5", &trusted_keys);
         assert!(matches!(up_to_date, UpdateCheckOutcome::UpToDate { .. }));
 
-        // 3. Download + SHA-256 mismatch aborts and deletes temp/staging directory
+        // 3. Missing detached .sig (404) is rejected
+        let unsigned_url = format!("http://127.0.0.1:{actual_port}/updates/unsigned.json");
+        let missing_sig =
+            check_for_update_from_url_with_keys(&unsigned_url, true, "0.1.4", &trusted_keys);
+        assert!(
+            matches!(missing_sig, UpdateCheckOutcome::Failed(ref msg) if msg.contains(".sig") || msg.contains("404")),
+            "missing .sig must fail: {missing_sig:?}"
+        );
+
+        // 4. 302 redirect on manifest is rejected (never followed)
+        let redir_url = format!("http://127.0.0.1:{actual_port}/updates/redirect.json");
+        let redir_res =
+            check_for_update_from_url_with_keys(&redir_url, true, "0.1.4", &trusted_keys);
+        assert!(
+            matches!(redir_res, UpdateCheckOutcome::Failed(ref msg) if msg.contains("302")),
+            "302 redirect must fail: {redir_res:?}"
+        );
+
+        // 5. Download + SHA-256 mismatch aborts and deletes temp/staging directory
         let exe_dir = tmp.path().join("install_dir");
         fs::create_dir_all(&exe_dir).unwrap();
         let err = download_and_stage_update(&manifest_bad_sha, &exe_dir, true).unwrap_err();
@@ -1330,12 +1684,17 @@ mod tests {
             "staging dir must be removed after SHA-256 failure"
         );
 
-        // 3b. Non-existent/unwritable install dir fails cleanly before any network request
+        // 5b. 302 redirect on ZIP download is rejected and staging is cleaned
+        let err = download_and_stage_update(&manifest_redirect, &exe_dir, true).unwrap_err();
+        assert!(err.contains("302"), "expected 302 rejection on zip: {err}");
+        assert!(!exe_dir.join(STAGING_DIR_NAME).exists());
+
+        // 5c. Non-existent/unwritable install dir fails cleanly before any network request
         let missing_dir = tmp.path().join("does_not_exist_dir");
         let err = download_and_stage_update(&detected, &missing_dir, true).unwrap_err();
         assert!(err.contains("does not exist") || err.contains("not writable"), "{err}");
 
-        // 4. Valid download + SHA-256 match + DEFLATE extraction + MZ check succeeds
+        // 6. Valid download + constant-time SHA-256 match + DEFLATE extraction + MZ check succeeds
         let staged = download_and_stage_update(&detected, &exe_dir, true).unwrap();
         assert_eq!(staged.version, "0.1.5");
         assert!(staged.staged_manager_exe.is_file());
@@ -1343,25 +1702,13 @@ mod tests {
             .staged_packer_exe
             .as_ref()
             .is_some_and(|p| p.is_file()));
-        assert!(
-            !staged.staging_dir.join("update_download.zip.part").exists(),
-            "downloaded zip temp file must be cleaned after extraction"
-        );
+        assert!(!staged.staging_dir.join("update_download.zip.part").exists());
         assert!(fs::read(&staged.staged_manager_exe)
             .unwrap()
             .starts_with(b"MZ"));
         assert!(fs::read(staged.staged_packer_exe.as_ref().unwrap())
             .unwrap()
             .starts_with(b"MZ"));
-
-        // 5. Swap script generation writes safe .cmd with PID wait, .old backup & rollback
-        let script = write_update_swap_script(&staged, 42424, tmp.path()).unwrap();
-        let script_text = fs::read_to_string(&script).unwrap();
-        assert!(script_text.contains("PID=42424"));
-        assert!(script_text.contains("rsm-manager.exe.old"));
-        assert!(script_text.contains("rsm-packer.exe.old"));
-        assert!(script_text.contains(":rollback_all"));
-        assert!(script_text.contains(":rollback_mgr"));
 
         let _ = server_handle.join();
     }
@@ -1380,7 +1727,7 @@ mod tests {
         let slip_sha = sha256_hex(&slip_zip);
 
         let mut routes = HashMap::new();
-        routes.insert("/dl/slip.zip".to_string(), slip_zip);
+        routes.insert("/dl/slip.zip".to_string(), MockResp::Ok(slip_zip));
         let (port, handle) = spawn_loopback_server(routes, 1);
 
         let manifest = UpdateManifest {

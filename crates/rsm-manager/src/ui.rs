@@ -611,19 +611,32 @@ impl RsmManagerApp {
                 Ok(result) => {
                     self.manager_update_apply_rx = None;
                     match result {
-                        Ok(staged) => match launch_update_swap_helper(&staged) {
-                            Ok(_) => {
-                                self.state.manager_update_status = Some(format!(
-                                    "Restarting into RSM Stage Manager v{}...",
-                                    staged.version
-                                ));
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                            }
-                            Err(e) => {
+                        Ok(staged) => {
+                            // Re-check that no stage install/open worker started while downloading.
+                            if self.worker_rx.is_some() || self.open_rx.is_some() {
+                                let _ = std::fs::remove_dir_all(&staged.staging_dir);
                                 self.state.manager_update_applying = false;
-                                self.state.manager_update_error = Some(e);
+                                self.state.manager_update_error = Some(
+                                    "A stage operation is in progress. Wait for it to finish, then click RETRY UPDATE."
+                                        .to_string(),
+                                );
+                            } else {
+                                match launch_update_swap_helper(&staged) {
+                                    Ok(_) => {
+                                        self.state.manager_update_status = Some(format!(
+                                            "Restarting into RSM Stage Manager v{}...",
+                                            staged.version
+                                        ));
+                                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                    }
+                                    Err(e) => {
+                                        let _ = std::fs::remove_dir_all(&staged.staging_dir);
+                                        self.state.manager_update_applying = false;
+                                        self.state.manager_update_error = Some(e);
+                                    }
+                                }
                             }
-                        },
+                        }
                         Err(e) => {
                             self.state.manager_update_applying = false;
                             self.state.manager_update_error = Some(e);

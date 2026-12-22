@@ -4,11 +4,14 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use rsm_core::approval::StageChannel;
 use rsm_core::fixed_block::verify_fixed_block;
+use rsm_core::journal::atomic_write_bytes;
 use rsm_core::pack::{
     pack_stage_with_options, read_terrain_accuracy_from_json_file, validate_rsmstage_with_options,
     BuildNumber, PackOptions, PackSpec, ValidateOptions,
 };
-use rsm_core::signing::{generate_keypair_to_dir, sign_rsmstage, SignatureStatus};
+use rsm_core::signing::{
+    generate_keypair_to_dir, sign_manifest_bytes, sign_rsmstage, SignatureStatus,
+};
 use rsm_core::trust_catalog::sign_trust_catalog_file;
 
 #[derive(Parser)]
@@ -120,6 +123,18 @@ enum Commands {
         #[arg(long)]
         catalog: PathBuf,
         /// Signer display name recorded in `catalog.json.sig`.
+        #[arg(long, default_value = "Rally Studio Maker")]
+        signer: String,
+    },
+    /// Sign a `manager-latest.json` (`rsm_manager_update_manifest/1`) file with an Ed25519 private key, emitting detached `<manifest>.sig`.
+    SignManifest {
+        /// Path to the Ed25519 private key hex file.
+        #[arg(long)]
+        key: PathBuf,
+        /// Path to the `manager-latest.json` update manifest file to sign.
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Signer display name recorded in `<manifest>.sig`.
         #[arg(long, default_value = "Rally Studio Maker")]
         signer: String,
     },
@@ -374,9 +389,111 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 sig_path.display()
             );
         }
+        Commands::SignManifest {
+            key,
+            manifest,
+            signer,
+        } => {
+            let sig_path = sign_update_manifest_file(&manifest, &key, &signer)?;
+            println!(
+                "Signed update manifest {} -> {}",
+                manifest.display(),
+                sig_path.display()
+            );
+        }
     }
 
     Ok(())
+}
+
+/// Validate a `manager-latest.json` (`rsm_manager_update_manifest/1`) file and emit a detached
+/// Ed25519 signature at `<manifest_path>.sig` (never logs or echoes private key material).
+fn sign_update_manifest_file(
+    manifest_path: &std::path::Path,
+    privkey_path: &std::path::Path,
+    signer: &str,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    const MAX_UPDATE_MANIFEST_BYTES: usize = 64 * 1024;
+    const EXPECTED_SCHEMA: &str = "rsm_manager_update_manifest/1";
+
+    let raw_manifest = std::fs::read(manifest_path)?;
+    if raw_manifest.is_empty() || raw_manifest.len() > MAX_UPDATE_MANIFEST_BYTES {
+        return Err(format!(
+            "update manifest size {} bytes is out of bounds (1..={MAX_UPDATE_MANIFEST_BYTES})",
+            raw_manifest.len()
+        )
+        .into());
+    }
+    let val: serde_json::Value = serde_json::from_slice(&raw_manifest)?;
+    let schema = val
+        .get("schema")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    if schema != EXPECTED_SCHEMA {
+        return Err(format!(
+            "unsupported update manifest schema '{schema}' (expected '{EXPECTED_SCHEMA}')"
+        )
+        .into());
+    }
+    let version = val
+        .get("version")
+        .and_then(|v| v.as_str())
+        .ok_or("update manifest missing string 'version'")?;
+    let mut parts = version.split('.');
+    let valid_semver = match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(a), Some(b), Some(c), None) => [a, b, c].iter().all(|s| {
+            !s.is_empty()
+                && s.bytes().all(|ch| ch.is_ascii_digit())
+                && !(s.len() > 1 && s.starts_with('0'))
+        }),
+        _ => false,
+    };
+    if !valid_semver {
+        return Err(format!(
+            "update manifest version '{version}' must be strict major.minor.patch"
+        )
+        .into());
+    }
+    let zip_sha = val
+        .get("zip_sha256")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .ok_or("update manifest missing string 'zip_sha256'")?;
+    if zip_sha.len() != 64 || !zip_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("update manifest 'zip_sha256' must be exactly 64 hex characters".into());
+    }
+    let zip_url = val
+        .get("zip_url")
+        .and_then(|v| v.as_str())
+        .ok_or("update manifest missing string 'zip_url'")?;
+    let rest = zip_url
+        .strip_prefix("https://")
+        .ok_or("update manifest 'zip_url' must start with https://")?;
+    let slash = rest
+        .find('/')
+        .ok_or("update manifest 'zip_url' must contain a '/' path")?;
+    let authority = &rest[..slash];
+    let path = &rest[slash..];
+    if !authority.eq_ignore_ascii_case("rallystudiomaker.com")
+        || path.contains("..")
+        || path.contains('\\')
+        || path.contains('@')
+    {
+        return Err(format!(
+            "update manifest 'zip_url' '{zip_url}' is not an allowed https://rallystudiomaker.com/... URL"
+        )
+        .into());
+    }
+
+    let priv_hex = std::fs::read_to_string(privkey_path)?;
+    let sig_file = sign_manifest_bytes(&raw_manifest, &priv_hex, signer)?;
+    let sig_bytes = serde_json::to_vec_pretty(&sig_file)?;
+
+    let mut sig_os = manifest_path.as_os_str().to_os_string();
+    sig_os.push(".sig");
+    let sig_path = PathBuf::from(sig_os);
+    atomic_write_bytes(&sig_path, &sig_bytes)?;
+    Ok(sig_path)
 }
 
 fn main() -> ExitCode {

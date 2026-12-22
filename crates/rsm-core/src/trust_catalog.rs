@@ -323,6 +323,8 @@ fn winhttp_https_get(host: &str, path: &str, max_bytes: usize) -> Option<Vec<u8>
     const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
     const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
     const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
+    const WINHTTP_OPTION_REDIRECT_POLICY: u32 = 88;
+    const WINHTTP_OPTION_REDIRECT_POLICY_NEVER: u32 = 0;
 
     #[link(name = "winhttp")]
     extern "system" {
@@ -339,6 +341,12 @@ fn winhttp_https_get(host: &str, path: &str, max_bytes: usize) -> Option<Vec<u8>
             n_connect_timeout: i32,
             n_send_timeout: i32,
             n_receive_timeout: i32,
+        ) -> i32;
+        fn WinHttpSetOption(
+            h_internet: Hinternet,
+            dw_option: u32,
+            lp_buffer: *mut c_void,
+            dw_buffer_length: u32,
         ) -> i32;
         fn WinHttpConnect(
             h_session: Hinternet,
@@ -443,6 +451,20 @@ fn winhttp_https_get(host: &str, path: &str, max_bytes: usize) -> Option<Vec<u8>
         return None;
     }
 
+    // Never silently follow HTTP/HTTPS redirects (prevents cross-host allowlist bypass).
+    let mut redirect_policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    if unsafe {
+        WinHttpSetOption(
+            req.0,
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            (&mut redirect_policy as *mut u32).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    } == 0
+    {
+        return None;
+    }
+
     if unsafe { WinHttpSendRequest(req.0, std::ptr::null(), 0, std::ptr::null_mut(), 0, 0, 0) } == 0
     {
         return None;
@@ -519,6 +541,8 @@ fn winhttp_https_download_to_file(
     const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
     const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
     const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
+    const WINHTTP_OPTION_REDIRECT_POLICY: u32 = 88;
+    const WINHTTP_OPTION_REDIRECT_POLICY_NEVER: u32 = 0;
 
     #[link(name = "winhttp")]
     extern "system" {
@@ -535,6 +559,12 @@ fn winhttp_https_download_to_file(
             n_connect_timeout: i32,
             n_send_timeout: i32,
             n_receive_timeout: i32,
+        ) -> i32;
+        fn WinHttpSetOption(
+            h_internet: Hinternet,
+            dw_option: u32,
+            lp_buffer: *mut c_void,
+            dw_buffer_length: u32,
         ) -> i32;
         fn WinHttpConnect(
             h_session: Hinternet,
@@ -641,6 +671,20 @@ fn winhttp_https_download_to_file(
         return Err(io_err("WinHttpOpenRequest failed"));
     }
 
+    // Never silently follow HTTP/HTTPS redirects (prevents cross-host allowlist bypass).
+    let mut redirect_policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    if unsafe {
+        WinHttpSetOption(
+            req.0,
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            (&mut redirect_policy as *mut u32).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    } == 0
+    {
+        return Err(io_err("WinHttpSetOption(REDIRECT_POLICY_NEVER) failed"));
+    }
+
     if unsafe { WinHttpSendRequest(req.0, std::ptr::null(), 0, std::ptr::null_mut(), 0, 0, 0) } == 0
     {
         return Err(io_err("WinHttpSendRequest failed"));
@@ -682,6 +726,7 @@ fn winhttp_https_download_to_file(
     loop {
         let mut avail: u32 = 0;
         if unsafe { WinHttpQueryDataAvailable(req.0, &mut avail) } == 0 {
+            drop(file);
             let _ = fs::remove_file(dst);
             return Err(io_err("WinHttpQueryDataAvailable failed"));
         }
@@ -716,7 +761,11 @@ fn winhttp_https_download_to_file(
             break;
         }
         let slice = &buf[..read_now as usize];
-        file.write_all(slice)?;
+        if let Err(e) = file.write_all(slice) {
+            drop(file);
+            let _ = fs::remove_file(dst);
+            return Err(e.into());
+        }
         hasher.update(slice);
         total += read_now as u64;
     }
@@ -831,5 +880,92 @@ mod tests {
         assert_eq!(parsed.approved.len(), 1);
         assert_eq!(parsed.approved[0].display_label, None);
         assert_eq!(parsed.approved[0].page_url, None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn winhttp_redirect_policy_never_option_is_accepted_on_request_handle() {
+        use core::ffi::c_void;
+        type Hinternet = *mut c_void;
+        const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
+        const INTERNET_DEFAULT_HTTPS_PORT: u16 = 443;
+        const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
+        const WINHTTP_OPTION_REDIRECT_POLICY: u32 = 88;
+        const WINHTTP_OPTION_REDIRECT_POLICY_NEVER: u32 = 0;
+
+        #[link(name = "winhttp")]
+        extern "system" {
+            fn WinHttpOpen(
+                psz_agent_w: *const u16,
+                dw_access_type: u32,
+                psz_proxy_w: *const u16,
+                psz_proxy_bypass_w: *const u16,
+                dw_flags: u32,
+            ) -> Hinternet;
+            fn WinHttpConnect(
+                h_session: Hinternet,
+                pswz_server_name: *const u16,
+                n_server_port: u16,
+                dw_reserved: u32,
+            ) -> Hinternet;
+            fn WinHttpOpenRequest(
+                h_connect: Hinternet,
+                pwsz_verb: *const u16,
+                pwsz_object_name: *const u16,
+                pwsz_version: *const u16,
+                pwsz_referrer: *const u16,
+                ppwsz_accept_types: *const *const u16,
+                dw_flags: u32,
+            ) -> Hinternet;
+            fn WinHttpSetOption(
+                h_internet: Hinternet,
+                dw_option: u32,
+                lp_buffer: *mut c_void,
+                dw_buffer_length: u32,
+            ) -> i32;
+            fn WinHttpCloseHandle(h_internet: Hinternet) -> i32;
+        }
+
+        let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+        let agent = wide("RSM-StageManager-Test/0.1");
+        let host = wide("rallystudiomaker.com");
+        let verb = wide("GET");
+        let path = wide("/updates/manager-latest.json");
+
+        unsafe {
+            let session = WinHttpOpen(
+                agent.as_ptr(),
+                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+            );
+            assert!(!session.is_null());
+            let conn = WinHttpConnect(session, host.as_ptr(), INTERNET_DEFAULT_HTTPS_PORT, 0);
+            assert!(!conn.is_null());
+            let req = WinHttpOpenRequest(
+                conn,
+                verb.as_ptr(),
+                path.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                WINHTTP_FLAG_SECURE,
+            );
+            assert!(!req.is_null());
+
+            let mut policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+            let ok = WinHttpSetOption(
+                req,
+                WINHTTP_OPTION_REDIRECT_POLICY,
+                (&mut policy as *mut u32).cast::<c_void>(),
+                std::mem::size_of::<u32>() as u32,
+            );
+            assert_ne!(ok, 0, "WinHttpSetOption(REDIRECT_POLICY_NEVER) must succeed");
+
+            WinHttpCloseHandle(req);
+            WinHttpCloseHandle(conn);
+            WinHttpCloseHandle(session);
+        }
     }
 }

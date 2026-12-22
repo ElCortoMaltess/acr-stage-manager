@@ -544,3 +544,100 @@ fn packer_cli_forwards_terrain_accuracy_from_menu_card_and_stage_info() {
     assert!(val_stdout.contains("GRADE C"));
     assert!(val_stdout.contains("LOW-ACCURACY TERRAIN (30 m DEM"));
 }
+
+#[test]
+fn packer_cli_sign_manifest_roundtrip_and_rejects_bad_schema_or_url() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    let exe = env!("CARGO_BIN_EXE_rsm-packer");
+
+    let keys_dir = dir.join("keys");
+    let st = Command::new(exe)
+        .args(["keygen", "--out", keys_dir.to_str().unwrap()])
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let priv_key = keys_dir.join("rsm_signing.key");
+    let pub_hex = std::fs::read_to_string(keys_dir.join("rsm_signing.pub"))
+        .unwrap()
+        .trim()
+        .to_string();
+
+    // 1. Valid manager-latest.json signs cleanly and verifies with rsm_core::signing
+    let manifest_path = dir.join("manager-latest.json");
+    let valid_json = format!(
+        r#"{{
+  "schema": "rsm_manager_update_manifest/1",
+  "version": "0.1.4",
+  "released_at": "2026-12-22T09:00:00Z",
+  "zip_url": "https://rallystudiomaker.com/downloads/RSM_StageManager_v0.1.4_win64.zip",
+  "zip_sha256": "{}",
+  "zip_bytes": 4958519,
+  "notes": ["In-app auto-updater"]
+}}"#,
+        "a".repeat(64)
+    );
+    std::fs::write(&manifest_path, &valid_json).unwrap();
+
+    let sign_out = Command::new(exe)
+        .args([
+            "sign-manifest",
+            "--key",
+            priv_key.to_str().unwrap(),
+            "--manifest",
+            manifest_path.to_str().unwrap(),
+            "--signer",
+            "Rally Studio Maker",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        sign_out.status.success(),
+        "sign-manifest failed: {}",
+        String::from_utf8_lossy(&sign_out.stderr)
+    );
+    let sig_path = dir.join("manager-latest.json.sig");
+    assert!(sig_path.is_file());
+
+    let raw_manifest = std::fs::read(&manifest_path).unwrap();
+    let raw_sig = std::fs::read(&sig_path).unwrap();
+    let status =
+        rsm_core::signing::verify_signature_bytes(&raw_manifest, &raw_sig, &[pub_hex.as_str()])
+            .unwrap();
+    assert!(matches!(
+        status,
+        rsm_core::signing::SignatureStatus::OfficialVerified { .. }
+    ));
+
+    // 2. Non-allowlisted zip_url must be refused before signing
+    let bad_manifest = dir.join("bad-manifest.json");
+    std::fs::write(
+        &bad_manifest,
+        format!(
+            r#"{{
+  "schema": "rsm_manager_update_manifest/1",
+  "version": "0.1.4",
+  "released_at": "2026-12-22T09:00:00Z",
+  "zip_url": "https://evil.example/payload.zip",
+  "zip_sha256": "{}"
+}}"#,
+            "a".repeat(64)
+        ),
+    )
+    .unwrap();
+    let bad_out = Command::new(exe)
+        .args([
+            "sign-manifest",
+            "--key",
+            priv_key.to_str().unwrap(),
+            "--manifest",
+            bad_manifest.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !bad_out.status.success(),
+        "sign-manifest must refuse non-allowlisted zip_url"
+    );
+    assert!(!dir.join("bad-manifest.json.sig").exists());
+}
